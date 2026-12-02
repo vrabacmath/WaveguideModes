@@ -1,4 +1,5 @@
 #include "workflows/interface_spectrum.h"
+#include <Eigen/Eigenvalues>
 #include <Eigen/SparseLU>
 #include <Eigen/SparseCholesky>
 #include <Spectra/HermEigsSolver.h>
@@ -157,7 +158,7 @@ InterfaceMode interface_dense_mode(const SparseInterfaceMatrix& C,
 InterfaceSearch search_interface_modes(const SparseInterfaceMatrix& C,
     const SparseInterfaceMatrix& E, double lower, double upper, int intervals,
     bool refine, const Eigen::VectorXcd& seed,
-    const std::function<void(const InterfaceMode&)>& on_sample, bool dense) {
+    const std::function<void(const InterfaceMode&)>& on_sample, bool dense, bool spectral_hints) {
     if (!std::isfinite(lower) || !std::isfinite(upper) || upper <= lower || intervals < 1)
         throw std::invalid_argument("Require a finite increasing search interval and positive interval count");
     InterfaceSearch result;
@@ -175,6 +176,28 @@ InterfaceSearch search_interface_modes(const SparseInterfaceMatrix& C,
     };
     for (int j = 0; j <= intervals; ++j)
         evaluate(std::lerp(lower, upper, double(j) / intervals));
+    if (spectral_hints) {
+        const Eigen::MatrixXcd source_block(E.adjoint() * C);
+        const Eigen::ComplexEigenSolver<Eigen::MatrixXcd> eig(source_block, false);
+        if (eig.info() == Eigen::Success) {
+            std::vector<double> hints;
+            for (const auto value : eig.eigenvalues())
+                if (value.real() > lower && value.real() < upper) hints.push_back(value.real());
+            std::sort(hints.begin(), hints.end());
+            hints.erase(std::unique(hints.begin(), hints.end()), hints.end());
+            for (std::size_t i = 0; i < hints.size(); ++i) {
+                const double z = hints[i];
+                const double left = i == 0 ? lower : hints[i - 1];
+                const double right = i + 1 == hints.size() ? upper : hints[i + 1];
+                // Sample on both sides so neighboring guesses can bracket separate dips.
+                const double step = std::min({(upper - lower) / (8.0 * intervals),
+                                              (z - left) / 4, (right - z) / 4});
+                evaluate(z - step);
+                evaluate(z);
+                evaluate(z + step);
+            }
+        }
+    }
     if (seed.size()) {
         if (seed.size() != C.cols() || !seed.allFinite() || seed.norm() == 0)
             throw std::invalid_argument("Invalid interface search seed");

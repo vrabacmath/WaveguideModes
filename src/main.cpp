@@ -743,6 +743,8 @@ int main(int argc, char** argv) try {
         options.nm = 12;
         options.window_radius = 3;
         options.colbrook = 3;
+        options.multipole_order = 8;
+        options.points_per_disk = 32;
         // options.transverse_points = 48;
         options.z_intervals = 100;
         run_interface_bands(up, disks_up, down, disks_down, options, out_dir, true);

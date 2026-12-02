@@ -143,10 +143,10 @@ void compute_interface_bands(const InterfaceBandOptions& opt, const Crystal& upp
         }
         InterfaceSearch search;
         try {
-            search = search_interface_modes(C, E, lower, upper, intervals, true, seed);
+            search = search_interface_modes(C, E, lower, upper, intervals, true, seed, {}, false, opt.refined);
         } catch (const std::runtime_error& error) {
             std::cerr << "At theta=" << theta << ", retrying with dense SVD (" << error.what() << ")\n";
-            search = search_interface_modes(C, E, lower, upper, intervals, true, seed, {}, true);
+            search = search_interface_modes(C, E, lower, upper, intervals, true, seed, {}, true, opt.refined);
         }
         const auto write_point = [&](std::ostream& out, double z, double sigma) {
             out << point << ',' << theta << ',' << z << ',' << omega0 + opt.delta * z << ',' << sigma;

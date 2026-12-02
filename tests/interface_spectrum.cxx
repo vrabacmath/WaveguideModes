@@ -71,6 +71,23 @@ TEST(InterfaceSpectrum, RefinesNarrowMinimumAndHonorsBounds) {
     EXPECT_NEAR(mode.sigma, 1e-8, 1e-14);
 }
 
+TEST(InterfaceSpectrum, SpectralHintsFindDipsBetweenCoarseSamples) {
+    MatrixXcd C = MatrixXcd::Zero(4, 2), E = C;
+    E.topRows(2).setIdentity();
+    C(0, 0) = .81;
+    C(1, 1) = .95;
+    C(2, 0) = 1e-8;
+    C(3, 1) = 2e-8;
+    const auto coarse = search_interface_modes(C.sparseView(), E.sparseView(), 0, 1, 2, true, {}, {}, true);
+    EXPECT_TRUE(coarse.minima.empty());
+    const auto hinted = search_interface_modes(C.sparseView(), E.sparseView(), 0, 1, 2, true, {}, {}, true, true);
+    ASSERT_EQ(hinted.minima.size(), 2);
+    EXPECT_NEAR(hinted.minima[0].first, .81, 1e-12);
+    EXPECT_NEAR(hinted.minima[1].first, .95, 1e-12);
+    EXPECT_NEAR(hinted.minima[0].second, 1e-8, 1e-14);
+    EXPECT_NEAR(hinted.minima[1].second, 2e-8, 1e-14);
+}
+
 TEST(InterfaceSpectrum, ExactNullspaceAndBoundaryMinimum) {
     MatrixXcd C = MatrixXcd::Zero(5, 3), E = C;
     E.topRows(3).setIdentity();

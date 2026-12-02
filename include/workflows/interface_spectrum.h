@@ -36,6 +36,8 @@ struct InterfaceSearch {
 };
 
 // Sample intervals+1 grid points, optionally add the seed's Rayleigh shift,
+// and, with spectral_hints, add real parts of eigenvalues of E^*C (E embeds
+// orthonormal source columns). All hints are checked against the full residual.
 // then refine every bracketed dip with bounded golden-section searches.
 // Reuses the factorization's symbolic analysis and the previous singular vector
 // between shifts; numerical factors are recomputed for each new z.
@@ -44,5 +46,6 @@ struct InterfaceSearch {
 InterfaceSearch search_interface_modes(const SparseInterfaceMatrix& C,
     const SparseInterfaceMatrix& E, double lower, double upper, int intervals,
     bool refine = true, const Eigen::VectorXcd& seed = {},
-    const std::function<void(const InterfaceMode&)>& on_sample = {}, bool dense = false);
+    const std::function<void(const InterfaceMode&)>& on_sample = {}, bool dense = false,
+    bool spectral_hints = false);
 }
