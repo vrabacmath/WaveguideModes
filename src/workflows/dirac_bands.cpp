@@ -1,4 +1,5 @@
 #include "workflows/dirac_bands.h"
+#include <filesystem>
 
 namespace workflows {
 
@@ -64,17 +65,39 @@ namespace workflows {
                (family.G.adjoint() * weighted_flux) * family.source_speeds.asDiagonal();
     }
 
-    void capacitance_dirac_bands(const Crystal& crystal, int reference_disk, int max_nm, int Npath) {
+    CapacitanceBandsAtPoint capacitance_bands_at(const Crystal& crystal, const DiracModeFamily& family,
+                                               Vector2d alpha) {
+        CapacitanceBandsAtPoint result;
+        result.matrix = dirac_capacitance_matrix(crystal, family, alpha);
+        ComplexEigenSolver<MatrixXcd> es(result.matrix, false);
+        if (es.info() != Success || !es.eigenvalues().allFinite())
+            throw std::runtime_error("Capacitance eigenvalue solve failed");
+        result.shifts = es.eigenvalues();
+        std::sort(result.shifts.data(), result.shifts.data() + result.shifts.size(),
+                  [](cpxd x, cpxd y) { return x.real() < y.real(); });
+        return result;
+    }
+
+    void capacitance_dirac_bands(const Crystal& crystal, int reference_disk, int max_nm, int Npath,
+                                 bool project, int start, const std::string& output_dir) {
+        const std::filesystem::path directory(output_dir);
+        std::filesystem::create_directories(directory);
+        auto open_csv = [&](const char* name) {
+            std::ofstream out;
+            out.exceptions(std::ios::failbit | std::ios::badbit);
+            out.open(directory / name);
+            return out;
+        };
         const auto limit = decode_nm(max_nm);
         std::vector<DiracModeFamily> families;
-        for (int m_ang = 0; m_ang <= limit.m_ang; ++m_ang) {
+        for (int m_ang = start; m_ang <= limit.m_ang; ++m_ang) {
             families.push_back(build_dirac_mode_family(crystal, reference_disk, 10 * limit.n_rad + m_ang));
             const auto& family = families.back();
             std::cout << "   nm=" << family.nm << ": omega_0=" << family.omega0
                       << ", resonant disks=" << family.disk_indices.size()
                       << ", multiplicity=" << family.G.cols() << '\n';
         }
-        std::ofstream sources("dirac_capacitance_sources.csv");
+        auto sources = open_csv("dirac_capacitance_sources.csv");
         sources.precision(std::numeric_limits<double>::max_digits10);
         sources << "nm,column,disk,basis,radius,source_speed,omega0\n";
         for (const auto& family : families)
@@ -86,14 +109,32 @@ namespace workflows {
                             << s << ',' << disk.r << ',' << disk.v_b << ',' << family.omega0 << '\n';
             }
 
-        std::ofstream out_lo("dirac_capacitance_bands_leading.csv");
-        std::ofstream out_cap("dirac_capacitance_matrix_per_alpha.csv");
+        auto out_lo = open_csv("dirac_capacitance_bands_leading.csv");
+        auto out_cap = open_csv("dirac_capacitance_matrix_per_alpha.csv");
         out_cap.setf(std::ios::scientific);
         out_cap.precision(std::numeric_limits<double>::max_digits10);
         out_lo.setf(std::ios::scientific);
         out_lo.precision(std::numeric_limits<double>::max_digits10);
 
-        std::vector<KPoint> path = crystal.make_m_gamma_k_m_path(Npath);
+
+        std::vector<KPoint> path;
+        if (!project) {
+            path = crystal.make_m_gamma_k_m_path(Npath);
+        } else {
+            if (Npath < 2)
+                throw std::invalid_argument("Projected bands require at least two points per Bloch direction");
+            const auto [b1, b2] = crystal.get_reciprocal_vectors();
+            path.reserve(static_cast<std::size_t>(Npath) * Npath);
+            for (int i = 0; i < Npath; ++i) {
+                const double s = double(i) / (Npath - 1);
+                for (int j = 0; j < Npath; ++j) {
+                    // alpha.a1=2*pi*s is the tangential Bloch phase. At fixed s,
+                    // sweep one full transverse period alpha.a2 in [0,2*pi).
+                    const Vector2d alpha = s * b1 + (double(j) / Npath) * b2;
+                    path.push_back({s, alpha.x(), alpha.y()});
+                }
+            }
+        }
         for (std::size_t a = 0; a < path.size(); ++a) {
             const KPoint& kp = path[a];
             for (std::size_t fi = 0; fi < families.size(); ++fi) {
@@ -141,11 +182,13 @@ namespace workflows {
                 }
                 out_cap << "\n";
             }
+            cout << "step " << a << "/" << path.size() << " done\n";
         }
         out_lo.close();
         out_cap.close();
-        std::cout << "[wrote] dirac_capacitance_bands_leading.csv (leading-order seeds), "
-                    "dirac_capacitance_matrix_per_alpha.csv (C^reg per alpha)\n";
+        sources.close();
+        std::cout << "[wrote] " << directory.string()
+                  << "/dirac_capacitance_{sources,bands_leading,matrix_per_alpha}.csv\n";
     }
 
 } // namespace dirac_bands

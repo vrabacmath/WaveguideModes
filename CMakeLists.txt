@@ -139,13 +139,15 @@ add_library(waveguide_core STATIC
     src/workflows/patch_capacitance.cpp
     src/workflows/bent_waveguide.cpp
     src/workflows/bent_waveguide_patch.cpp
-    src/workflows/interface_patch.cxx
+    src/workflows/periodic_interface_patch.cxx
+    src/workflows/interface_spectrum.cxx
     src/workflows/interface_field.cxx
     src/workflows/colbrook_convergence.cpp
     src/workflows/bent_waveguide_field.cpp
     src/workflows/bent_waveguide_exact.cpp
     src/hex_crystal.cpp
     src/workflows/dirac_bands.cpp
+    src/workflows/hexagonal_band_run.cpp
 )
 
 # Apply precompiled headers if enabled

@@ -191,6 +191,56 @@ void Crystal::compute_high_symmetry_bands(double omega_lo, double omega_hi, int 
               << " (s,omega,sigma_min,log_abs_det,alpha_x,alpha_y)\n";
 }
 
+void Crystal::compute_interface_bands(double omega_lo, double omega_hi, double omega0,
+    int window_radius, int patch_radius, int colbrook, LatticeVectors up, LatticeVectors down, int nm,
+    std::vector<Disk> disks_up, std::vector<Disk> disks_down, int fringe, int npd, double v, int Nmultipole,
+    int n_z, int mode_index, int Npath, std::string prefix) {
+    if (!(omega_lo < omega_hi)) std::swap(omega_lo, omega_hi);
+
+    double delta = get_delta();
+
+    std::string filename = prefix +"interface_band_" + std::to_string(mode_index) + ".csv";
+
+     std::ofstream out(filename);
+    out.setf(std::ios::scientific);
+    out.precision(std::numeric_limits<double>::max_digits10);
+
+    auto path = make_m_gamma_k_m_path(Npath);
+
+    std::cout << "  interface bands: " << path.size() << " k-points, " << n_z
+              << " z samples\n";
+
+    for (int p = 0; p < static_cast<int>(path.size()); ++p) {
+        const KPoint& kp = path[p];
+        auto ip = build_periodic_interface_patch(window_radius, patch_radius, colbrook, up, down, nm,
+                disks_up, disks_down, fringe, npd, omega0, Vector2d(kp.alpha_x, kp.alpha_y), v, Nmultipole, true, false);
+        const auto C = assemble_interface_sparse_matrix(ip);
+        const auto layout = make_interface_layout(ip);
+        const auto E = interface_embedding(layout);
+        double max_z = C.toDense().eigenvalues().real().maxCoeff();
+        for (int i = 0; i < n_z; ++i) {
+            double z = max_z * (static_cast<double>(i) / static_cast<double>(n_z - 1));
+            MatrixXcd shifted = C - z * E;
+            const MatrixMeasure measure = measure_matrix(shifted);
+            double omega = omega0 + delta * z;
+            if (omega < omega_lo || omega > omega_hi) {
+                std::cout << "    interface bands k-point " << (p + 1) << "/" << path.size()
+                          << "  s=" << kp.s << "  omega=" << omega
+                          << "  is outside the requested range [" << omega_lo << "," << omega_hi
+                          << "]\n";
+                continue;
+            }
+            out << kp.s << "," << omega << "," << measure.sigma_min << "," << measure.log_abs_det
+                << "," << kp.alpha_x << "," << kp.alpha_y << "\n";
+        }
+
+        std::cout << "    interface bands k-point " << (p + 1) << "/" << path.size()
+                  << "  s=" << kp.s << "\n";
+    }
+
+    std::cout << "  [wrote] " << filename << "\n";
+}
+
 void Crystal::compute_local_bands(double omega_lo, double omega_hi, int n_omega,
                                   double omega_imag, const std::string& filename,
                                   Vector2d center, double radius, int n_alpha) {

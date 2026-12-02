@@ -17,7 +17,8 @@ add_executable(UnitTests
     tests.cxx
     colbrook_convergence.cxx
     interface_patch.cxx
-    # hex_crystal.cxx
+    interface_spectrum.cxx
+    hex_crystal.cxx
     # neumann_mode.cxx
     # multipole_dtn.cxx
 )

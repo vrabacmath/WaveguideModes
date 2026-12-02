@@ -17,6 +17,7 @@
 
 #include <iostream>
 #include <string>
+#include <string_view>
 
 #include "workflows/line_defect_bands.h"
 #include "workflows/defect_capacitance_bands.h"
@@ -28,15 +29,20 @@
 #include "workflows/bent_waveguide_patch.h"
 #include "workflows/colbrook_convergence.h"
 #include "workflows/dirac_bands.h"
-#include "workflows/interface_patch.h"
+#include "workflows/hexagonal_band_run.h"
+#include "workflows/periodic_interface_patch.h"
 #include "workflows/interface_field.h"
+#include "workflows/interface_spectrum.h"
 #include "hex_crystal.h"
 
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <complex>
+#include <ctime>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -46,6 +52,48 @@
 #include <vector>
 
 #include "Eigen/Dense"
+
+#include <filesystem>
+namespace fs = std::filesystem;
+
+
+std::string make_run_id() {
+    auto now = std::chrono::system_clock::now();
+    auto tt  = std::chrono::system_clock::to_time_t(now);
+    auto ms  = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    std::ostringstream ss;
+    ss << std::put_time(std::localtime(&tt), "%Y%m%d_%H%M%S")
+       << "_" << std::setfill('0') << std::setw(3) << ms.count();
+    return ss.str();
+}
+
+std::string ensure_dir(const std::string& dir) {
+    fs::create_directories(dir);
+    return dir;
+}
+
+std::string project_root_dir() {
+#ifdef PROJECT_SOURCE_DIR
+    return fs::path(PROJECT_SOURCE_DIR).lexically_normal().string();
+#else
+    return fs::current_path().lexically_normal().string();
+#endif
+}
+
+std::string repo_data_dir(const std::string& dir_name) {
+    const fs::path path = fs::path(project_root_dir()) / dir_name;
+    return ensure_dir(path.string());
+}
+
+std::string repo_run_dir(const std::string& dir_name, const std::string& run_suffix) {
+    const fs::path parent = repo_data_dir(dir_name);
+    const std::string name = make_run_id() + "_" + run_suffix;
+    // Atomically claim a fresh directory, even when runs start in the same millisecond.
+    for (std::size_t attempt = 0; ; ++attempt) {
+        const fs::path path = parent / (name + (attempt ? "_" + std::to_string(attempt) : ""));
+        if (fs::create_directory(path)) return path.string();
+    }
+}
 
 using namespace Eigen;
 
@@ -168,7 +216,7 @@ void save_singular_vector(const std::string& filename, const VectorXcd& vector,
 }
 
 void save_interface_singular_vector(const std::string& filename, const VectorXcd& vector,
-                                    const workflows::InterfacePatch& p, double z, double sigma) {
+                                    const workflows::PeriodicInterfacePatch& p, double z, double sigma) {
     const auto layout = workflows::make_interface_layout(p);
     if (vector.size() != layout.cols)
         throw std::invalid_argument("Interface mode vector does not match its column layout");
@@ -178,7 +226,7 @@ void save_interface_singular_vector(const std::string& filename, const VectorXcd
     out.precision(std::numeric_limits<double>::max_digits10);
     out << "# z=" << z << ", sigma_min=" << sigma << '\n';
     out << "# nm=" << p.nm << ", n_rad=" << p.nm / 10 << ", m_ang=" << p.m_ang
-        << ", beta=" << p.beta << ", omega0=" << p.omega0 << '\n';
+        << ", theta=" << p.theta << ", format_version=4, beta=" << p.beta << ", omega0=" << p.omega0 << '\n';
     out << "# Coordinates are those of C=-V_target H V_source/(2 omega0); "
            "multiply by source_speed when using unscaled G0 field bases.\n";
     out << "dof,cell_x,cell_y,template_id,origin_x,origin_y,disk,basis,source_speed,real,imag\n";
@@ -200,11 +248,54 @@ void save_interface_singular_vector(const std::string& filename, const VectorXcd
     std::cout << "[wrote] " << filename << " at z=" << z << ", sigma_min=" << sigma << '\n';
 }
 
+// Reindex saved coefficients by physical labels, permitting a seed from another
+// patch radius. Cropping/zero extension is only an initial guess, not a result.
+VectorXcd load_interface_seed(const std::string& filename, const workflows::PeriodicInterfacePatch& p) {
+    const auto layout = workflows::make_interface_layout(p);
+    VectorXcd seed = VectorXcd::Zero(layout.cols);
+    std::ifstream in(filename);
+    if (!in) throw std::runtime_error("Cannot open interface seed: " + filename);
+    std::string line;
+    bool header = false;
+    std::vector<bool> seen(layout.cols, false);
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line.front() == '#') continue;
+        if (!header) {
+            if (line != "dof,cell_x,cell_y,template_id,origin_x,origin_y,disk,basis,source_speed,real,imag")
+                throw std::invalid_argument("Seed must be an interface_singular_vector CSV");
+            header = true;
+            continue;
+        }
+        std::istringstream row(line);
+        std::vector<std::string> fields;
+        std::string field;
+        while (std::getline(row, field, ',')) fields.push_back(field);
+        if (fields.size() != 11) throw std::invalid_argument("Malformed interface seed row");
+        const int x = std::stoi(fields[1]), y = std::stoi(fields[2]);
+        if (x != 0) throw std::invalid_argument("A periodic interface seed must contain only cell_x=0");
+        const int disk = std::stoi(fields[6]), basis = std::stoi(fields[7]);
+        const int count = y < 0 ? p.disks_down.size() : p.disks_up.size();
+        if (disk < 0 || disk >= count || basis < 0 || basis >= p.modes)
+            throw std::invalid_argument("Seed disk/basis labels do not match this interface");
+        const auto found = layout.column_start.find({x, y});
+        if (found == layout.column_start.end()) continue;
+        const auto j = found->second + p.modes * disk + basis;
+        if (seen[j]) throw std::invalid_argument("Duplicate physical DOF in interface seed");
+        seen[j] = true;
+        seed[j] = std::complex<double>(std::stod(fields[9]), std::stod(fields[10]));
+    }
+    if (!header || !seed.allFinite() || seed.norm() == 0)
+        throw std::invalid_argument("Interface seed has no finite nonzero coefficients on this patch");
+    return seed.normalized();
+}
+
 void print_usage(const char* prog) {
     std::cout
         << "Usage: " << prog << " <mode> [options]\n\n"
         << "Wave speeds (trailing optional args, default 1.0 except hexagonal-dirac v_b=0.1):\n"
         << "  v = background medium, v_b = crystal resonator interior, v_bd = defect interior.\n\n"
+        << "Interface options: --alpha <alpha_x> <alpha_y>, theta=a1.dot(alpha), u(r+a1)=exp(i*theta)u(r).\n\n"
         << "Modes:\n"
         << "  line-defect-M        Subwavelength line-defect band via the multipole operator M^eps.\n"
         << "                       Optional: <num_alpha> [n_gauss] [v] [v_b] [v_bd]\n"
@@ -232,6 +323,10 @@ void print_usage(const char* prog) {
         << "                       Default disks: (r,v_b)=(0.09,0.09),(0.11,0.11).\n"
         << "                       Supplying v_b sets both speeds; v_b2 overrides disk 1.\n"
         << "                       Set scan_dirac_candidates=0 to skip additional local Dirac scans.\n"
+        << "                       For projected bulk and interface minima: --interface [--nm 12] [--sigma-max 1e-5].\n"
+        << "                       --refined adds adaptive phase sampling of interface branches.\n"
+        << "                       --mirror reflects the upper cell with each disk's radius and speed.\n"
+        << "                       Add --equivalent-bulk when both projected bulk spectra coincide.\n"
         << "  hexagonal-dirac     Direct local scan near K; defaults target omega=2.546138.\n"
         << "                       Optional: [n_omega=121] [n_alpha=21] [omega_lo=2.546132]\n"
         << "                       [omega_hi=2.546144] [omega_imag=1e-8] [radius=0.15]\n"
@@ -264,13 +359,15 @@ void print_usage(const char* prog) {
         << "                       [max_radius=20] [num_intervals=15000] [points_per_disk=32]\n"
         << "                       [nm=12] [z_min=0] [z_max=auto] [radius=0.35] [defect_radius=0.35]\n"
         << "                       [v=1] [v_b=1] [v_bd=0.35/0.455] [grid_points=101] [fringe=1]\n"
-        << "  interface-modes     Reflected two-material area scan; radius increases by 2.\n"
+        << "  interface-modes     Two-material transverse strip scan; radius increases by 2.\n"
         << "                       [window_radius=2] [colbrook=2] [min_radius=max(window_radius,2)]\n"
-        << "                       [max_radius=min_radius+2] [num_intervals=100] [points_per_disk=32]\n"
-        << "                       [nm=12] [z_min=0] [z_max=auto] [omega0=18.411837813] [Nmultipole=ceil(omega0)+5]\n"
-        << "                       [v=1] [grid_points=801] [fringe=0] [export_best_vector=0]\n"
+        << "                       [max_radius=10] [num_intervals=100] [points_per_disk=50]\n"
+        << "                       [nm=11] [z_min=0] [z_max=10; 0 selects auto] [omega0=neumann_zero(nm)]\n"
+        << "                       [Nmultipole=auto from largest exterior k*r]\n"
+        << "                       [v=2] [grid_points=64] [fringe=0] [export_best_vector=0]\n"
+        << "                       [--alpha alpha_x alpha_y] [--solver sparse|dense] [--no-refine] [--seed vector.csv] [--verify]\n"
         << "  interface-field     Same arguments; always save mode vectors, then export local field\n"
-        << "                       bases as tessellated_interface_*.csv (grid_points >= 16).\n"
+        << "                       bases over one a1 period (grid_points >= 16 sets normal resolution).\n"
         << "  colbrook-convergence Track a local minimum for all four size/material mode cases.\n"
         << "                       Optional: [case=all] [N_list=8,12,16,20,30,40] [W_list=1,2,3,4,5,6]\n"
         << "                       [points_per_disk=32] [intervals=100] [passes=3] [half_width=0.2]\n"
@@ -492,30 +589,102 @@ int main(int argc, char** argv) try {
         return 0;
     }
 
+    if (mode == "hexagonal-lattice" && argc > 2 &&
+        (std::string_view(argv[2]).starts_with("--") || std::string_view(argv[2]) == "-h")) {
+        try {
+            workflows::HexagonalBandOptions opt;
+            std::ostringstream command, overrides;
+            for (int i = 0; i < argc; ++i) command << (i ? " " : "") << std::quoted(argv[i]);
+            auto argument = [&](int& i, const std::string& flag) {
+                if (++i >= argc || std::string_view(argv[i]).starts_with("--"))
+                    throw std::invalid_argument("Missing value for " + flag);
+                const std::string value = argv[i];
+                overrides << ' ' << std::quoted(value);
+                return value;
+            };
+            for (int i = 2; i < argc; ++i) {
+                const std::string flag = argv[i];
+                if (i > 2) overrides << ' ';
+                overrides << flag;
+                const auto number = [&](auto convert) {
+                    const auto value = argument(i, flag);
+                    std::size_t used = 0;
+                    const auto parsed = convert(value, &used);
+                    if (used != value.size()) throw std::invalid_argument("Invalid value for " + flag + ": " + value);
+                    return parsed;
+                };
+                const auto integer = [&]() { return number([](const auto& s, auto* pos) { return std::stoi(s, pos); }); };
+                const auto real = [&]() { return number([](const auto& s, auto* pos) { return std::stod(s, pos); }); };
+                if (flag == "--interface") opt.interface = true;
+                else if (flag == "--refined") opt.refined = opt.interface = true;
+                else if (flag == "--mirror") opt.mirror = true;
+                else if (flag == "--equivalent-bulk") opt.equivalent_bulk = true;
+                else if (flag == "--sigma-max") opt.sigma_max = real();
+                else if (flag == "--projected") opt.projected = true;
+                else if (flag == "--nm") opt.nm = integer();
+                else if (flag == "--k-points") opt.k_points = integer();
+                else if (flag == "--transverse-points") opt.transverse_points = integer();
+                else if (flag == "--points-per-disk") opt.points_per_disk = integer();
+                else if (flag == "--window-radius") opt.window_radius = integer();
+                else if (flag == "--patch-radius") opt.patch_radius = integer();
+                else if (flag == "--colbrook") opt.colbrook = integer();
+                else if (flag == "--fringe") opt.fringe = integer();
+                else if (flag == "--multipole-order") opt.multipole_order = integer();
+                else if (flag == "--z-intervals") opt.z_intervals = integer();
+                else if (flag == "--delta") opt.delta = real();
+                else if (flag == "--background-speed") opt.background_speed = real();
+                else if (flag == "--radii") opt.radii = std::array{real(), real()};
+                else if (flag == "--speeds") opt.speeds = std::array{real(), real()};
+                else if (flag == "--omega-range") opt.omega_range = std::pair{real(), real()};
+                else if (flag == "--help" || flag == "-h") { print_usage(argv[0]); return 0; }
+                else throw std::invalid_argument("Unknown band option: " + flag + "; use hexagonal-lattice --help");
+            }
+            if (opt.omega_range && !opt.interface)
+                throw std::invalid_argument("--omega-range applies to the interface scan; add --interface");
+            const auto directory = repo_run_dir("run_data_directory", "hexagonal_lattice");
+            std::cout << "Run directory: " << directory << std::endl;
+            workflows::run_hexagonal_bands(opt, directory, command.str(), overrides.str());
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "hexagonal-lattice: " << error.what() << '\n';
+            return 1;
+        }
+    }
+
     // brand new experiment: hexagonal lattice of circular disks, compute the high-symmetry bands, the python file is now plotting this
     if (mode == "hexagonal-lattice") {
+        using namespace workflows;
         const int n_omega = (argc > 2) ? std::stoi(argv[2]) : 20;
         const int n_path = (argc > 3) ? std::stoi(argv[3]) : 20;
         const int n_alpha = (argc > 4) ? std::stoi(argv[4]) : 20;
-        const double r1 = (argc > 5) ? std::stod(argv[5]) : 0.09;
-        const double r2 = (argc > 6) ? std::stod(argv[6]) : 0.11;
+        const double r1 = (argc > 5) ? std::stod(argv[5]) : 0.1;
+        const double r2 = (argc > 6) ? std::stod(argv[6]) : 0.1;
         const double omega_lo = (argc > 7) ? std::stod(argv[7]) : 0.0;
         const double omega_hi = (argc > 8) ? std::stod(argv[8]) : 5.0;
         const double delta = (argc > 9) ? std::stod(argv[9]) : 0.001;
-        const double v = (argc > 10) ? std::stod(argv[10]) : 1.0;
-        const double v_b = (argc > 11) ? std::stod(argv[11]) : 0.09;
+        const double v = (argc > 10) ? std::stod(argv[10]) : 1.45;
+        const double v_b = (argc > 11) ? std::stod(argv[11]) : 0.1;
         // A supplied legacy v_b sets both disks unless v_b2 is supplied as well.
-        const double v_b2 = (argc > 13) ? std::stod(argv[13]) : (argc > 11 ? v_b : 0.11);
-        const int reference_disk = (argc > 14) ? std::stoi(argv[14]) : 0;
-        const bool scan_dirac_candidates = (argc > 12) ? std::stoi(argv[12]) != 0 : true;
+        const double v_b2 = (argc > 12) ? std::stod(argv[12]) : (argc > 11 ? v_b : 0.1);
+        const int reference_disk = (argc > 13) ? std::stoi(argv[13]) : 0;
+        const bool scan_dirac_candidates = (argc > 14) ? std::stoi(argv[14]) != 0 : true;
         std::cout << "Computing high-symmetry bands for a hexagonal lattice of circular disks with parameters:\n"
                   << "  omega in [" << omega_lo << "," << omega_hi << "], " << n_omega << " omega samples, delta = " << delta
                   << ", v = " << v << "\n";
         const std::vector<Disk> disks{
-            {r1, Vector2d(0.5, std::sqrt(3.0) / 6), v_b},
-            {r2, Vector2d(1.0, std::sqrt(3.0) / 3), v_b2}
+            {r2, Vector2d(1.0, std::sqrt(3.0) / 3), v_b2},
+            {r1, Vector2d(0.5, std::sqrt(3.0) / 6), v_b}
         };
         const Vector2d a1(1.0, 0.0), a2(0.5, std::sqrt(3.0) / 2);
+        double rad = 1. / 3.;
+        // const std::vector<Disk> disks{
+        //     {0.05, (0.5 + rad) * a1 + 0.5 * a2, 0.05},
+        //     {0.05, (0.5 - rad) * a1 + 0.5 * a2, 0.05},
+        //     {0.05, 0.5 * a1 + (0.5 + rad) * a2, 0.05},
+        //     {0.05, 0.5 * a1 + (0.5 - rad) * a2, 0.05},
+        //     {0.05, (0.5 - rad) * a1 + (0.5 + rad) * a2, 0.05},
+        //     {0.05, (0.5 + rad) * a1 + (0.5 - rad) * a2, 0.05}
+        // };
         Crystal crystal(disks, delta, a1, a2, 36, v);
         for (std::size_t i = 0; i < disks.size(); ++i)
             std::cout << "  disk " << i << ": r=" << disks[i].r << ", v_b=" << disks[i].v_b
@@ -546,8 +715,37 @@ int main(int argc, char** argv) try {
         //     std::cout << "Scanning mode " << mode_index << " in range [" << range.first << ", " << range.second << "]\n";
         //     crystal.compute_high_symmetry_bands(range.first, range.second, n_omega, 0., mode_index, (range.second - range.first)*0.5, n_path, false, scan_dirac_candidates);
         // }
-        // crystal.compute_high_symmetry_bands(omega_lo, omega_hi, n_omega, 0., "crystal_hex_bands.csv", n_path, false, scan_dirac_candidates);
-        workflows::capacitance_dirac_bands(crystal, reference_disk, 25, n_alpha);
+        // crystal.compute_high_symmetry_bands(omega_lo, omega_hi, n_omega, 0., 0,
+        //                                     (omega_hi - omega_lo) * 0.5, n_path, false, scan_dirac_candidates);
+        const LatticeVectors up{Vector2d(1.0, 0.0), Vector2d(0.5, std::sqrt(3.0) / 2)};
+        const LatticeVectors down{Vector2d(1.0, 0.0), Vector2d(-0.5, -std::sqrt(3.0) / 2)};
+
+        double ra = 0.09, rb = 0.11;
+
+        const std::vector<Disk> disks_up{
+            {ra, Vector2d(1.0, std::sqrt(3.0) / 3), ra},
+            {rb, Vector2d(0.5, std::sqrt(3.0) / 6), rb}
+        };
+         std::vector<Disk> disks_down{
+            {ra, Vector2d(1.0, std::sqrt(3.0) / 3), ra},
+            {rb, Vector2d(0.5, std::sqrt(3.0) / 6), rb}
+        };
+        for (auto& d : disks_down) {
+                d.c.y() = -d.c.y();
+                d.c.x()-= down.a1.x() + down.a2.x();
+            }
+
+        const std::string out_dir = repo_run_dir("run_data_directory", "hexagonal_lattice");
+        std::cout << "Run directory: " << out_dir << std::endl;
+        // workflows::capacitance_dirac_bands(crystal, reference_disk, 10, n_alpha, false, 0, out_dir);
+        InterfaceBandOptions options;
+        options.background_speed = v;
+        options.nm = 12;
+        options.window_radius = 3;
+        options.colbrook = 3;
+        // options.transverse_points = 48;
+        options.z_intervals = 100;
+        run_interface_bands(up, disks_up, down, disks_down, options, out_dir, true);
 
         // ./bin/WaveguideModes hexagonal-lattice 200 20 20 0.12 0.12 3.1925 3.1936 0.001 1.0 0.1
         // ./bin/WaveguideModes hexagonal-lattice 300 20 20 0.12 0.12 1.5345 1.5354 0.001 1.0 0.1
@@ -560,115 +758,177 @@ int main(int argc, char** argv) try {
     if (mode == "interface-modes" || mode == "interface-field") {
         try {
             using namespace workflows;
-            const int window_radius = (argc > 2) ? std::stoi(argv[2]) : 2;
-            const int colbrook = (argc > 3) ? std::stoi(argv[3]) : 2;
-            const int min_radius = (argc > 4) ? std::stoi(argv[4]) : std::max(window_radius, 2);
-            const int max_radius = (argc > 5) ? std::stoi(argv[5]) : 10;
-            const int Nz = (argc > 6) ? std::stoi(argv[6]) : 100;
-            const int npd = (argc > 7) ? std::stoi(argv[7]) : 50;
-            const int nm = (argc > 8) ? std::stoi(argv[8]) : 11;
-            const double z_min = (argc > 9) ? std::stod(argv[9]) : 0.0;
-            double z_max = (argc > 10) ? std::stod(argv[10]) : 10.0;
-            const double omega0 = (argc > 11) ? std::stod(argv[11]) : neumann_zero(nm);
-            int Nmultipole = (argc > 12) ? std::stoi(argv[12]) : std::ceil(omega0) + 5;
-            const double v = (argc > 13) ? std::stod(argv[13]) : 1.0;
+            bool sparse = true, refine = true, verify = false;
+            std::string seed_file;
+            Vector2d alpha = Vector2d::Zero();
+            std::vector<std::string> args{argv[0], argv[1]};
+            for (int i = 2; i < argc; ++i) {
+                const std::string arg = argv[i];
+                if (arg == "--solver" || arg == "--seed" || arg == "--alpha") {
+                    if (++i == argc) throw std::invalid_argument("Missing value for " + arg);
+                    const std::string value = argv[i];
+                    if (arg == "--alpha") {
+                        if (++i == argc) throw std::invalid_argument("--alpha requires alpha_x and alpha_y");
+                        alpha = Vector2d(std::stod(value), std::stod(argv[i]));
+                    }
+                    else if (arg == "--seed") seed_file = value;
+                    else if (value == "sparse" || value == "dense") sparse = value == "sparse";
+                    else throw std::invalid_argument("--solver must be sparse or dense");
+                } else if (arg == "--verify") verify = true;
+                else if (arg == "--no-refine") refine = false;
+                else if (arg.starts_with("--")) throw std::invalid_argument("Unknown option: " + arg);
+                else args.push_back(arg);
+            }
+            if (!sparse && (verify || !seed_file.empty()))
+                throw std::invalid_argument("--verify and --seed apply to --solver sparse");
+            const int argn = static_cast<int>(args.size());
+            const int window_radius = (argn > 2) ? std::stoi(args[2]) : 2;
+            const int colbrook = (argn > 3) ? std::stoi(args[3]) : 2;
+            const int min_radius = (argn > 4) ? std::stoi(args[4]) : std::max(window_radius, 2);
+            const int max_radius = (argn > 5) ? std::stoi(args[5]) : 10;
+            const int Nz = (argn > 6) ? std::stoi(args[6]) : 100;
+            const int npd = (argn > 7) ? std::stoi(args[7]) : 50;
+            const int nm = (argn > 8) ? std::stoi(args[8]) : 11;
+            const double z_min = (argn > 9) ? std::stod(args[9]) : 0.0;
+            double z_max = (argn > 10) ? std::stod(args[10]) : 10.0;
+            const double omega0 = (argn > 11) ? std::stod(args[11]) : neumann_zero(nm);
+            int Nmultipole = (argn > 12) ? std::stoi(args[12]) : decode_nm(nm).m_ang;
+            const double v = (argn > 13) ? std::stod(args[13]) : 1.45;
             const bool export_field = mode == "interface-field";
-            const int grid_points = (argc > 14) ? std::stoi(argv[14]) : 801;
-            const int fringe = (argc > 15) ? std::stoi(argv[15]) : 0;
-            const bool export_vector = export_field || (argc > 16 && std::stoi(argv[16]) != 0);
-            if (argc > 17 || window_radius < 0 || min_radius < window_radius || max_radius < min_radius ||
+            const int grid_points = (argn > 14) ? std::stoi(args[14]) : 64;
+            const int fringe = (argn > 15) ? std::stoi(args[15]) : 0;
+            const bool export_vector = export_field || (argn > 16 && std::stoi(args[16]) != 0);
+            if (argn > 17 || window_radius < 0 || min_radius < window_radius || max_radius < min_radius ||
                 colbrook < 0 || fringe < 0 || Nz < 1 || npd < 8 ||
                 Nmultipole < decode_nm(nm).m_ang || Nmultipole > (npd - 2) / 2 || grid_points < (export_field ? 16 : 1) ||
-                !std::isfinite(z_min) || (argc > 10 && (!std::isfinite(z_max) || z_max < z_min)) ||
+                !std::isfinite(z_min) || (argn > 10 && (!std::isfinite(z_max) || z_max < z_min)) ||
                 !std::isfinite(omega0) || omega0 <= 0 || !std::isfinite(v) || v <= 0)
                 throw std::invalid_argument("Require 0 <= window_radius <= min_radius <= max_radius, "
                     "nonnegative buffers, valid nm, Nz >= 1, npd >= 8, "
                     "m=nm%10 <= Nmultipole and npd > 2*Nmultipole+1, positive frequency/speed, "
                     "and a finite increasing z range");
 
-            const LatticeVectors up{Vector2d(1.0, 0.0), Vector2d(0.5, std::sqrt(3.0) / 2)};
-            const LatticeVectors down{Vector2d(1.0, 0.0), Vector2d(0.5, -std::sqrt(3.0) / 2)};
-            // Two nonintersecting honeycomb sites. The old second center overlapped the first disk.
-            const std::vector<Disk> disks_up{
-                {0.09, Vector2d(0.5, std::sqrt(3.0) / 6), 0.09},
-                {0.11, Vector2d(1.0, std::sqrt(3.0) / 3), 0.11}
+            const fs::path out_dir = repo_run_dir("run_data_directory",
+                export_field ? "interface_field" : "interface_modes");
+            const auto output_path = [&](const std::string& name) {
+                return (out_dir / name).string();
             };
-            Nmultipole = std::max((double)decode_nm(nm).m_ang, std::ceil(omega0 * disks_up[0].r / v) + 5);
-            auto disks_down = disks_up;
-            for (auto& d : disks_down) d.c.y() = -d.c.y();
-            auto p = build_interface_patch(window_radius, min_radius, colbrook, up, down, nm,
-                disks_up, disks_down, fringe, npd, omega0, v, Nmultipole);
-            if (z_max < 1e-12) {
-                // Same heuristic as colbrook-tests, but gather matching physical rows in 2D.
-                const auto layout = make_interface_layout(p);
-                MatrixXcd squareC(p.bigC.cols(), p.bigC.cols());
-                for (Eigen::Index j = 0; j < p.bigC.cols(); ++j)
-                    squareC.row(j) = p.bigC.row(layout.source_rows[j]);
-                ComplexEigenSolver<MatrixXcd> es(squareC, false);
-                if (es.info() != Success || !es.eigenvalues().allFinite())
-                    throw std::runtime_error("Failed to estimate scan bound; supply z_min and z_max explicitly");
-                z_max = 1.5 * es.eigenvalues().real().maxCoeff();
+            std::cout << "Run directory: " << out_dir.string() << std::endl;
+
+            const LatticeVectors up{Vector2d(1.0, 0.0), Vector2d(0.5, std::sqrt(3.0) / 2)};
+            const LatticeVectors down{Vector2d(1.0, 0.0), Vector2d(-0.5, -std::sqrt(3.0) / 2)};
+            // superhoneycomb structure
+            // double rad = 0.38;
+            // const std::vector<Disk> disks_up{
+            //     {0.05, (0.5 + rad) * up.a1 + 0.5 * up.a2, 0.05},
+            //     {0.05, (0.5 - rad) * up.a1 + 0.5 * up.a2, 0.05},
+            //     {0.05, 0.5 * up.a1 + (0.5 + rad) * up.a2, 0.05},
+            //     {0.05, 0.5 * up.a1 + (0.5 - rad) * up.a2, 0.05},
+            //     {0.05, (0.5 - rad) * up.a1 + (0.5 + rad) * up.a2, 0.05},
+            //     {0.05, (0.5 + rad) * up.a1 + (0.5 - rad) * up.a2, 0.05}
+            // };
+            // rad = 0.28;
+            // std::vector<Disk> disks_down{
+            //     {0.05, (0.5 + rad) * up.a1 + 0.5 * up.a2, 0.05},
+            //     {0.05, (0.5 - rad) * up.a1 + 0.5 * up.a2, 0.05},
+            //     {0.05, 0.5 * up.a1 + (0.5 + rad) * up.a2, 0.05},
+            //     {0.05, 0.5 * up.a1 + (0.5 - rad) * up.a2, 0.05},
+            //     {0.05, (0.5 - rad) * up.a1 + (0.5 + rad) * up.a2, 0.05},
+            //     {0.05, (0.5 + rad) * up.a1 + (0.5 - rad) * up.a2, 0.05}
+            // };
+            double ra = 0.09, rb = 0.11;
+            const std::vector<Disk> disks_up{
+                {ra, Vector2d(1.0, std::sqrt(3.0) / 3), ra},
+                {rb, Vector2d(0.5, std::sqrt(3.0) / 6), rb}
+            };
+            std::vector<Disk> disks_down{
+                {ra, Vector2d(1.0, std::sqrt(3.0) / 3), ra},
+                {rb, Vector2d(0.5, std::sqrt(3.0) / 6), rb}
+            };
+
+            if (argn <= 12) {
+                // Resolve the largest exterior k*r; preserve an explicitly supplied cutoff.
+                for (const auto& disk : disks_up)
+                    Nmultipole = std::max(Nmultipole, static_cast<int>(std::ceil(omega0 * disk.r / v)) + 5);
             }
+            // auto disks_down = disks_up;
+            for (auto& d : disks_down) {
+                d.c.y() = -d.c.y();
+                d.c.x()-= down.a1.x() + down.a2.x();
+            }
+            auto p = build_periodic_interface_patch(window_radius, min_radius, colbrook, up, down, nm,
+                disks_up, disks_down, fringe, npd, omega0, alpha, v, Nmultipole, true, false);
+            if (z_max < 1e-12) z_max = 1.5 * assemble_interface_sparse_matrix(p).norm();
             if (!std::isfinite(z_max) || z_max <= z_min)
                 throw std::invalid_argument("Invalid scan bound; supply z_min and z_max explicitly");
 
-            std::cout << "Interface scan: z in [" << z_min << ", " << z_max << "], "
-                      << Nz + 1 << " samples per radius; local templates are reused.\n";
+            std::cout << std::setprecision(17) << "Interface scan: z in [" << z_min << ", " << z_max << "], "
+                      << Nz + 1 << " samples per radius; theta=" << p.theta << "; transverse templates are reused.\n";
             for (int M = min_radius; M <= max_radius; M += 2) {
                 p.patch_radius = M;
-                if (M != min_radius) p.bigC = assemble_interface_matrix(p);
-                const MatrixXcd& C = p.bigC;
-                if (!C.allFinite()) throw std::runtime_error("Interface operator contains non-finite entries");
+                const auto C = assemble_interface_sparse_matrix(p);
                 const auto layout = make_interface_layout(p);
-                // In 2D the source DOFs occupy separated row blocks, not one middleRows segment.
-                MatrixXcd squareC(C.cols(), C.cols());
-                for (Eigen::Index j = 0; j < C.cols(); ++j)
-                    squareC.row(j) = C.row(layout.source_rows[j]);
-                const double defect = (squareC - squareC.adjoint()).norm();
+                const auto E = interface_embedding(layout);
+                const VectorXcd seed = seed_file.empty() ? VectorXcd{} : load_interface_seed(seed_file, p);
+                if (seed.size()) {
+                    const VectorXcd embedded = E * seed;
+                    const double hint = (embedded.dot(C * seed) / embedded.squaredNorm()).real();
+                    std::cout << std::setprecision(17) << "  Seed Rayleigh shift=" << hint;
+                    if (hint < z_min || hint > z_max) std::cout << " (outside scan; bounds retained)";
+                    std::cout << '\n';
+                }
                 std::cout << "Scanning radius " << M << ": " << C.rows() << " x " << C.cols()
-                          << ", matching-cell relative Hermiticity defect: "
-                          << (squareC.norm() > 0 ? defect / squareC.norm() : 0) << std::endl;
-                const std::string filename = "interface_singular_values" + std::to_string(M) + ".csv";
+                          << ", " << C.nonZeros() << " nonzeros; " << (sparse ? "sparse" : "dense") << " solver" << std::endl;
+                const std::string filename = output_path("interface_singular_values" + to_string(nm) + "_" + std::to_string(M) + ".csv");
+                // Stream coarse samples so interrupted runs still leave useful data.
+                std::ofstream progress(filename);
+                progress.exceptions(std::ios::failbit | std::ios::badbit);
+                progress << std::setprecision(17) << "# theta=" << p.theta << ", nm=" << p.nm << ", omega0=" << p.omega0 << ", format_version=4\n";
+                int evaluations = 0;
+                auto result = search_interface_modes(C, E, z_min, z_max, Nz, refine && sparse, seed,
+                    [&](const InterfaceMode& candidate) {
+                        progress << candidate.z << ',' << candidate.sigma << '\n';
+                        if (++evaluations % 10 == 0 || evaluations == 1) {
+                            progress.flush();
+                            std::cout << "  evaluation " << evaluations << ": z=" << candidate.z
+                                      << ", sigma_min=" << candidate.sigma << std::endl;
+                        }
+                    }, !sparse);
+                progress.close();
+                // Refinement visits z out of order; retain a sorted plotting CSV.
                 std::ofstream out(filename);
                 out.exceptions(std::ios::failbit | std::ios::badbit);
-                out.precision(std::numeric_limits<double>::max_digits10);
-                double best_sigma = std::numeric_limits<double>::infinity();
-                double best_z = z_min;
-                for (int zi = 0; zi <= Nz; ++zi) {
-                    const double z = std::lerp(z_min, z_max, double(zi) / double(Nz));
-                    MatrixXcd shifted = C;
-                    for (Eigen::Index j = 0; j < C.cols(); ++j)
-                        shifted(layout.source_rows[j], j) -= z;
-                    // The scan only needs singular values. Compute V once at the best sample if requested.
-                    Eigen::BDCSVD<MatrixXcd> svd(shifted);
-                    if (svd.info() != Eigen::Success || !svd.singularValues().allFinite())
-                        throw std::runtime_error("Interface SVD failed at z=" + std::to_string(z));
-                    const double sigma = svd.singularValues().minCoeff();
-                    out << z << ',' << sigma << '\n';
-                    if (sigma < best_sigma) { best_sigma = sigma; best_z = z; }
-                    if (zi % std::max(1, Nz / 10) == 0 || zi == Nz) {
-                        out.flush();
-                        std::cout << "  sample " << zi + 1 << '/' << Nz + 1
-                                  << ": z=" << z << ", sigma_min=" << sigma << std::endl;
-                    }
-                }
+                out << std::setprecision(17) << "# theta=" << p.theta << ", nm=" << p.nm << ", omega0=" << p.omega0 << ", format_version=4\n";
+                for (const auto& [z, sigma] : result.samples) out << z << ',' << sigma << '\n';
                 out.close();
-                std::cout << "[wrote] " << filename << "; minimum sigma=" << best_sigma
-                          << " at z=" << best_z << '\n';
-                if (export_vector) {
-                    MatrixXcd shifted = C;
-                    for (Eigen::Index j = 0; j < C.cols(); ++j)
-                        shifted(layout.source_rows[j], j) -= best_z;
-                    Eigen::BDCSVD<MatrixXcd> svd(shifted, Eigen::ComputeThinV);
-                    if (svd.info() != Eigen::Success || !svd.singularValues().allFinite() || !svd.matrixV().allFinite())
-                        throw std::runtime_error("Interface singular-vector solve failed");
-                    const VectorXcd vector = svd.matrixV().col(C.cols() - 1);
-                    std::cout << "  mode residual=" << (shifted * vector).norm() << '\n';
-                    save_interface_singular_vector("interface_singular_vector_radius_" + std::to_string(M) + ".csv",
-                                                   vector, p, best_z, svd.singularValues().minCoeff());
+                auto& best = result.best;
+                std::cout << "[wrote] " << filename << "; minimum sigma=" << best.sigma
+                          << " at z=" << best.z << " (" << evaluations << " evaluations)\n";
+                if (best.z == z_min || best.z == z_max)
+                    std::cout << "  Minimum is at a search boundary; the scan does not bracket a resonance.\n";
+                if (verify) {
+                    const auto exact = interface_dense_mode(C, E, best.z);
+                    std::cout << "  Dense verification sigma=" << exact.sigma
+                              << ", sparse difference=" << best.sigma - exact.sigma << '\n';
+                    if (std::abs(best.sigma - exact.sigma) > 1e-10 * (C - best.z * E).norm() + 1e-3 * exact.sigma)
+                        throw std::runtime_error("Sparse/dense disagreement; rerun with --solver dense");
+                    best = exact;
                 }
+                double interface_mass = 0, outer_y_mass = 0;
+                for (const auto& [cell, start] : layout.column_start) {
+                    const auto width = p.modes * (cell.second < 0 ? p.disks_down.size() : p.disks_up.size());
+                    const double mass = best.vector.segment(start, width).squaredNorm();
+                    if (cell.second == -1 || cell.second == 0) interface_mass += mass;
+                    if (cell.second == -M || cell.second == M) outer_y_mass += mass;
+                }
+                std::cout << "  Interface rows (-1,0) norm fraction=" << interface_mass
+                          << ", outer transverse rows=" << outer_y_mass
+                          << ", normal residual=" << best.normal_residual << '\n';
+                if (export_vector)
+                    save_interface_singular_vector(output_path("interface_singular_vector_radius_" + to_string(nm) + "_" + std::to_string(M) + ".csv"),
+                        best.vector, p, best.z, best.sigma);
             }
-            if (export_field) run_interface_field(p, grid_points, "tessellated_interface");
+            if (export_field) run_interface_field(p, grid_points, output_path("tessellated_interface" + to_string(nm)));
             return 0;
         } catch (const std::exception& error) {
             std::cerr << mode << ": " << error.what() << '\n';

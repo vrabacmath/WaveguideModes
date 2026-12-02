@@ -12,6 +12,7 @@
 #include <cmath>
 #include "tools.h"
 #include <iostream>
+#include <vector>
 #if __has_include(<omp.h>)
 #include <omp.h>
 #endif
@@ -752,6 +753,14 @@ namespace Kernels {
         return gt - gt2;
     }
 
+    // The same spatial-series coefficients multiply every direct-lattice image.
+    inline std::vector<cpxd> biperiodic_series_weights(cpxd ratio, int cutoff) {
+        std::vector<cpxd> weights(std::max(0, 2 * cutoff + 1));
+        for (int q = 0; q <= 2 * cutoff; ++q)
+            weights[q] = std::pow(ratio, q) / std::tgamma(q + 1);
+        return weights;
+    }
+
     inline cpxd helmholtz_2D_biperiodic(cpxd k, Vector2d alpha, const Vector2d &x, const Vector2d &y,
                                         Vector2d a1, Vector2d a2, double epsilon = 0.0, int N = 20) {
         cpxd I = cpxd(0, 1.0);
@@ -787,7 +796,7 @@ namespace Kernels {
         Gspectral /= area;
 
         // Spatial sum
-        cpxd ratio = k * k / (4. * epsilon);
+        const auto weights = biperiodic_series_weights(k * k / (4. * epsilon), N);
         for (int p1 = -N; p1 <= N; p1++) {
             for (int p2 = -N; p2 <= N; p2++) {
                 Vector2d R_vec = p1 * a1 + p2 * a2;
@@ -798,12 +807,14 @@ namespace Kernels {
 
                 double R2epsilon = R2 * epsilon;
 
+                const double decay = std::exp(-R2epsilon);
+                if (decay == 0.) continue; // All spatial integrals here underflow as well.
                 double E = Tools::E1(R2epsilon);
                 cpxd term = exp(-I * alpha.dot(R_vec));
                 cpxd term2 = 0;
                 for (int q = 0; q <= 2 * N; q++) {
-                    term2 += pow(ratio, q) / tgamma(q + 1) * E;
-                    E = (exp(-R2epsilon) - R2epsilon * E) / (double) (q + 1);
+                    term2 += weights[q] * E;
+                    E = (decay - R2epsilon * E) / (double) (q + 1);
                 }
                 Gspatial += term * term2;
             }
@@ -848,7 +859,7 @@ namespace Kernels {
         Gspectral *= -I / area;
 
         // Spatial sum
-        cpxd ratio = k * k / (4. * epsilon);
+        const auto weights = biperiodic_series_weights(k * k / (4. * epsilon), N);
         for (int p1 = -N; p1 <= N; p1++) {
             for (int p2 = -N; p2 <= N; p2++) {
                 Vector2d R_vec = p1 * a1 + p2 * a2;
@@ -859,12 +870,14 @@ namespace Kernels {
 
                 double R2epsilon = R2 * epsilon;
 
+                const double decay = std::exp(-R2epsilon);
+                if (decay == 0.) continue; // All spatial integrals here underflow as well.
                 double E = Tools::E1(R2epsilon);
                 cpxd term = exp(-I * alpha.dot(R_vec));
-                cpxd term2 = Tools::E0(R2epsilon);
+                cpxd term2 = decay / R2epsilon;
                 for (int q = 1; q <= 2 * N; q++) {
-                    term2 += pow(ratio, q) / tgamma(q + 1) * E;
-                    E = (exp(-R2epsilon) - R2epsilon * E) / (double) (q);
+                    term2 += weights[q] * E;
+                    E = (decay - R2epsilon * E) / (double) (q);
                 }
                 Gspatial += term * term2 * -2.0 * (x - y - R_vec) * epsilon;
             }

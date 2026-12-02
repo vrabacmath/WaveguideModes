@@ -1,5 +1,4 @@
-#include "workflows/interface_patch.h"
-#include "multipole.h"
+#include "workflows/periodic_interface_patch.h"
 
 #include <algorithm>
 #include <chrono>
@@ -13,13 +12,13 @@ namespace workflows {
 
 using namespace Eigen;
 
-Vector2d interface_cell_origin(const InterfacePatch& ip, int x, int y) {
+Vector2d interface_cell_origin(const PeriodicInterfacePatch& ip, int x, int y) {
     if (y >= 0)
         return x * ip.lattice_up.a1 + y * ip.lattice_up.a2;
     return x * ip.lattice_down.a1 + (-y - 1) * ip.lattice_down.a2;
 }
 
-InterfaceLayout make_interface_layout(const InterfacePatch& ip) {
+InterfaceLayout make_interface_layout(const PeriodicInterfacePatch& ip) {
     if (ip.patch_radius < 0 || ip.colbrook < 0 || ip.modes < 1 ||
         ip.disks_up.empty() || ip.disks_down.empty())
         throw std::invalid_argument("Interface layout requires nonnegative radii and nonempty cells");
@@ -29,11 +28,9 @@ InterfaceLayout make_interface_layout(const InterfacePatch& ip) {
     };
     InterfaceLayout layout;
     const auto fill = [&](int radius, auto& starts, Eigen::Index& next) {
-        for (int x = -radius; x <= radius; ++x) {
-            for (int y = -radius; y <= radius; ++y) {
-                starts.emplace(InterfaceLayout::Cell{x, y}, next);
-                next += width(y);
-            }
+        for (int y = -radius; y <= radius; ++y) {
+            starts.emplace(InterfaceLayout::Cell{0, y}, next);
+            next += width(y);
         }
     };
     fill(ip.patch_radius, layout.column_start, layout.cols);
@@ -47,14 +44,15 @@ InterfaceLayout make_interface_layout(const InterfacePatch& ip) {
     return layout;
 }
 
-MatrixXcd assemble_interface_matrix(const InterfacePatch& ip) {
+namespace {
+template<class Scatter>
+void scatter_interface_blocks(const PeriodicInterfacePatch& ip, Scatter scatter) {
     const auto layout = make_interface_layout(ip);
     const int R = ip.window_radius + ip.fringe;
     if (ip.window_radius < 0 || ip.fringe < 0 ||
         ip.patch_colC.size() != static_cast<std::size_t>(2 * R + 2) ||
         ip.row_offsets.size() != ip.patch_colC.size())
         throw std::invalid_argument("Interface templates do not match the mesh radius");
-    MatrixXcd bigC = MatrixXcd::Zero(layout.rows, layout.cols);
     for (const auto& [cell, col_start] : layout.column_start) {
         const auto [cell_x, cell_y] = cell;
         const int t = std::clamp(R - cell_y, 0, 2 * R + 1);
@@ -67,29 +65,51 @@ MatrixXcd assemble_interface_matrix(const InterfacePatch& ip) {
             throw std::invalid_argument("Invalid interface block column for template " + std::to_string(t));
         for (std::size_t q = 0; q < targets.size(); ++q) {
             const auto& target = targets[q];
-            if (std::abs(target.local_x) > ip.window_radius ||
-                std::abs(target.local_y) > ip.window_radius)
+            if (std::abs(target.local_y) > ip.window_radius)
                 continue;
             const int target_y = cell_y + target.local_y;
-            const auto it = layout.row_start.find({cell_x + target.local_x, target_y});
+            const auto it = layout.row_start.find({cell_x, target_y});
             if (it == layout.row_start.end()) continue;
             const int count = static_cast<int>(
                 target_y < 0 ? ip.disks_down.size() : ip.disks_up.size());
             if (target.disk_number < 0 || target.disk_number >= count)
                 throw std::invalid_argument("Interface target disk does not belong to its global cell");
             const Eigen::Index row_start = it->second + ip.modes * target.disk_number;
-            bigC.block(row_start, col_start, ip.modes, width) =
-                localC.block(static_cast<Eigen::Index>(q) * ip.modes, 0, ip.modes, width);
+            scatter(row_start, col_start,
+                localC.block(static_cast<Eigen::Index>(q) * ip.modes, 0, ip.modes, width));
         }
     }
-    return bigC;
+}
 }
 
-InterfacePatch build_interface_patch(int window_radius, int patch_radius, int colbrook, 
+MatrixXcd assemble_interface_matrix(const PeriodicInterfacePatch& ip) {
+    const auto layout = make_interface_layout(ip);
+    MatrixXcd result = MatrixXcd::Zero(layout.rows, layout.cols);
+    scatter_interface_blocks(ip, [&](auto row, auto col, const auto& block) {
+        result.block(row, col, block.rows(), block.cols()) = block;
+    });
+    return result;
+}
+
+Eigen::SparseMatrix<std::complex<double>> assemble_interface_sparse_matrix(const PeriodicInterfacePatch& ip) {
+    const auto layout = make_interface_layout(ip);
+    std::vector<Eigen::Triplet<std::complex<double>>> entries;
+    scatter_interface_blocks(ip, [&](auto row, auto col, const auto& block) {
+        for (Eigen::Index j = 0; j < block.cols(); ++j)
+            for (Eigen::Index i = 0; i < block.rows(); ++i)
+                if (block(i, j) != std::complex<double>{})
+                    entries.emplace_back(row + i, col + j, block(i, j));
+    });
+    Eigen::SparseMatrix<std::complex<double>> result(layout.rows, layout.cols);
+    result.setFromTriplets(entries.begin(), entries.end());
+    return result;
+}
+
+PeriodicInterfacePatch build_periodic_interface_patch(int window_radius, int patch_radius, int colbrook, 
                                         LatticeVectors up, LatticeVectors down, int nm,
                                         vector<Disk> disks_up, vector<Disk> disks_down,
-                                        int fringe, int points_per_disk, double omega0, 
-                                        double v, int Nmultipole, bool verbose) {
+                                        int fringe, int points_per_disk, double omega0, Vector2d alpha,
+                                        double v, int Nmultipole, bool verbose, bool assemble_global) {
     const int m_ang = decode_nm(nm).m_ang;
     if (window_radius < 0 || patch_radius < window_radius || colbrook < 0 || fringe < 0)
         throw std::invalid_argument("Require 0 <= window_radius <= patch_radius and nonnegative buffers");
@@ -109,7 +129,9 @@ InterfacePatch build_interface_patch(int window_radius, int patch_radius, int co
         }
     }
  
-    InterfacePatch ip;
+    PeriodicInterfacePatch ip;
+    if (!alpha.allFinite()) throw std::invalid_argument("Bloch vector must be finite");
+    ip.theta = std::remainder(up.a1.dot(alpha), 2 * M_PI);
     ip.kV = v;
     ip.window_radius = window_radius;
     ip.patch_radius = patch_radius;
@@ -136,15 +158,24 @@ InterfacePatch build_interface_patch(int window_radius, int patch_radius, int co
     const int template_count = 2 * mesh_radius + 2;
     ip.meshes.resize(template_count);
     ip.disks.resize(template_count);
-    ip.disk_indices.resize(template_count);
+    ip.source_disks.resize(template_count);
     ip.row_offsets.resize(template_count);
     ip.patch_colC.resize(template_count);
     ip.patch_X.resize(template_count);
     ip.solve_diagnostics.resize(template_count);
 
-    // moving window of size (2*mesh_radius+1)^2 around each source site, with the source at the center
-    // we are moving from up to down, crossing an interface line.
-    // The source is always at (0,0) in local coordinates, and the mesh is translated to each source site.
+    // One tangential period, with a moving transverse window across the interface.
+    const double period = up.a1.norm(), angle = std::atan2(up.a1.y(), up.a1.x());
+    Matrix2d frame;
+    frame << up.a1.x(), up.a1.y(), -up.a1.y(), up.a1.x();
+    frame /= period;
+    // The existing Ewald kernel uses exp(-i*kbar*period).
+    const double kbar = -ip.theta / period;
+    const double order = std::round((ip.k.real() - kbar) * period / (2 * M_PI));
+    const double other = std::round((-ip.k.real() - kbar) * period / (2 * M_PI));
+    for (double n : {order, other})
+        if (std::abs(ip.k * ip.k - std::pow(kbar + 2 * M_PI * n / period, 2)) < 1e-12)
+            throw std::invalid_argument("Periodic Green function is singular at this Wood anomaly");
     for (int t = 0; t < template_count; ++t) {
         const auto started = std::chrono::steady_clock::now();
         const int source_y = mesh_radius - t;
@@ -152,84 +183,65 @@ InterfacePatch build_interface_patch(int window_radius, int patch_radius, int co
         const int mesh = t;
         auto& patch_mesh = ip.meshes[mesh];
         auto& disks = ip.disks[mesh];
-        auto& disk_indices = ip.disk_indices[mesh];
+        auto& source_disks = ip.source_disks[mesh];
+        BoundaryMesh rotated_mesh;
         auto& row_offsets = ip.row_offsets[mesh];
 
-        // Translate a square window to each source site; store coordinates relative to it.
-        // Keep all disks in the square (including fringe) in the exterior solve.
-        for (int x = -mesh_radius; x <= mesh_radius; ++x) {
-            for (int y = -mesh_radius; y <= mesh_radius; ++y) {
-                // The source is at the center of the window
-                const int global_y = source_y + y;
-                const Vector2d shift = interface_cell_origin(ip, x, global_y) - source_origin;
-                const auto& cell = global_y < 0 ? ip.disks_down : ip.disks_up;
-                for (std::size_t a = 0; a < cell.size(); ++a) {
-                    const auto& d = cell[a];
-                    disks.push_back(Disk{d.r, d.c + shift, d.v_b});
-                    BoundaryMesh disk(ip.N);
-                    disk.generate_circle(disks.back().r, disks.back().c);
-                    patch_mesh.add_mesh(disk);
-                    disk_indices.emplace(std::make_pair(x, y), static_cast<int>(disks.size()) - 1);
-                    row_offsets.push_back({x, y, static_cast<int>(a)});
-                }
+        for (int y = -mesh_radius; y <= mesh_radius; ++y) {
+            const int global_y = source_y + y;
+            const Vector2d shift = interface_cell_origin(ip, 0, global_y) - source_origin;
+            const auto& cell = global_y < 0 ? ip.disks_down : ip.disks_up;
+            for (std::size_t a = 0; a < cell.size(); ++a) {
+                const auto& d = cell[a];
+                disks.push_back(Disk{d.r, d.c + shift, d.v_b});
+                BoundaryMesh disk(ip.N), rotated(ip.N);
+                disk.generate_circle(d.r, disks.back().c);
+                Vector2d center = frame * disks.back().c;
+                center.x() -= period * std::round(center.x() / period);
+                rotated.generate_circle(d.r, center);
+                patch_mesh.add_mesh(disk);
+                rotated_mesh.add_mesh(rotated);
+                if (y == 0) source_disks.push_back(static_cast<int>(disks.size()) - 1);
+                row_offsets.push_back({y, static_cast<int>(a)});
             }
         }
-        // in this construction x = 0 and y = 0 is always the source
 
         const int window_size = static_cast<int>(disks.size());
         for (int i = 0; i < window_size; ++i) {
+            if (2 * disks[i].r >= period)
+                throw std::invalid_argument("A disk overlaps its periodic image");
             for (int j = 0; j < i; ++j) {
-                if ((disks[i].c - disks[j].c).norm() <= disks[i].r + disks[j].r)
-                    throw std::invalid_argument("Interface template " + std::to_string(t) +
-                        " has touching/overlapping disks " + std::to_string(j) + " and " + std::to_string(i));
+                Vector2d d = disks[i].c - disks[j].c;
+                d -= std::round(d.dot(up.a1) / up.a1.squaredNorm()) * up.a1;
+                if (d.norm() <= disks[i].r + disks[j].r)
+                    throw std::invalid_argument("Touching/overlapping disks in periodic interface template");
             }
         }
 
-        // compute the interior Neumann traces for this template, one column-block per defect resonator and mode
-        const int Ntot = patch_mesh.get_num_segments();
-        VectorXd sigma(Ntot);
-        for (int i = 0; i < Ntot; ++i) sigma(i) = patch_mesh.get_vertex(i).sigma;
-        MatrixXcd G = MatrixXcd::Zero(Ntot, ip.modes * window_size);
-        for (int q = 0; q < window_size; ++q) {
-            const int s0 = patch_mesh.get_start_index(q);
-
-            ip.Anorm = 1.0 / (std::sqrt(M_PI) * disks[q].r *
-                     std::sqrt(std::max(1.0 - double(m_ang * m_ang) / (ip.beta * ip.beta), 1e-12)));
-
-            for (int loc = 0; loc < ip.N; ++loc) {
-                const double theta = 2.0 * M_PI * double(loc) / double(ip.N);
-                for (int sgn = 0; sgn < ip.modes; ++sgn) {
-                    const double sign = (sgn == 0) ? 1.0 : -1.0;
-                    G(s0 + loc, ip.modes * q + sgn) =
-                        ip.Anorm * std::exp(cpxd(0, sign * double(m_ang) * theta));
-                }
+        // Project the 1D Ewald operators into the same global angular Fourier
+        // basis as the free-space patch. Rotation changes angular modes by exp(i*n*angle).
+        MatrixXcd B = SpectralOperators::fourier_basis(ip.N, ip.Nmultipole, window_size);
+        for (int n = -ip.Nmultipole; n <= ip.Nmultipole; ++n)
+            for (int q = 0; q < window_size; ++q) {
+                const double image = std::round(disks[q].c.dot(up.a1) / (period * period));
+                B.col((n + ip.Nmultipole) * window_size + q) *= std::exp(cpxd(0, n * angle - ip.theta * image));
             }
-        }
-        // Excite each disk/mode in the central cell independently.
-        const MatrixXcd B = SpectralOperators::fourier_basis(
-                                        ip.N, ip.Nmultipole, disks.size());
+        SpectralOperators ops(rotated_mesh);
+        MatrixXcd nodal, S, Kstar;
+        ops.PeriodicS(nodal, ip.k, kbar, period);
+        S = B.adjoint() * nodal * B / ip.N;
+        ops.PeriodicKstar(nodal, ip.k, kbar, period);
+        Kstar = B.adjoint() * nodal * B / ip.N;
 
-        vector<MatrixXcd> G0vecs;
-        vector<double> v0list;
-        for (auto iter = disk_indices.begin(); iter != disk_indices.end(); ++iter) {
-            if (iter -> first == std::make_pair(0, 0)) {
-                G0vecs.push_back(G.middleCols(ip.modes * iter -> second, ip.modes));
-                v0list.push_back(disks[iter -> second].v_b);
+        const double normalization = 1.0 / std::sqrt(M_PI *
+            (1.0 - double(m_ang * m_ang) / (ip.beta * ip.beta)));
+        MatrixXcd g0 = MatrixXcd::Zero(S.rows(), ip.modes * source_disks.size());
+        for (std::size_t a = 0; a < source_disks.size(); ++a)
+            for (int s = 0; s < ip.modes; ++s) {
+                const int n = s == 0 ? m_ang : -m_ang;
+                g0((n + ip.Nmultipole) * window_size + source_disks[a], ip.modes * a + s) =
+                    normalization / disks[source_disks[a]].r;
             }
-        }
-
-        MatrixXcd G0 = MatrixXcd::Zero(Ntot, ip.modes * G0vecs.size());
-        MatrixXd V0 = MatrixXd::Zero(ip.modes * G0vecs.size(), ip.modes * G0vecs.size());
-        for (std::size_t i = 0; i < G0vecs.size(); ++i) {
-            G0.middleCols(ip.modes * i, ip.modes) = G0vecs[i];
-            V0.block(i * ip.modes, i * ip.modes, ip.modes, ip.modes) = 
-                v0list[i] * MatrixXd::Identity(ip.modes, ip.modes);
-        }
-
-        const MatrixXcd g0 = B.adjoint() * G0 / ip.N;
-        MatrixXcd S, Kstar;
-        Multipole::S(S, ip.Nmultipole, ip.disks[mesh], ip.k);
-        Multipole::Kstar(Kstar, ip.Nmultipole, ip.disks[mesh], ip.k);
         if (!S.allFinite() || !Kstar.allFinite())
             throw std::runtime_error("Non-finite multipole operator in interface template " + std::to_string(t));
         auto temp = S.partialPivLu();
@@ -243,30 +255,30 @@ InterfacePatch build_interface_patch(int window_radius, int patch_radius, int co
         ip.solve_diagnostics[mesh] = {rcond, relative_residual,
             residual_norm / (S.norm() * X.norm() + g0.norm()), X.norm()};
         ip.patch_X[mesh] = X;
-        const MatrixXcd LamG = B * (0.5 * X + Kstar * X);
-
-        // speed matrix
-        MatrixXcd Vb = MatrixXcd::Zero(disks.size() * ip.modes, disks.size() * ip.modes);
-        for (std::size_t i = 0; i < disks.size(); ++i) {
-            Vb.block(i * ip.modes, i * ip.modes, ip.modes, ip.modes) = 
-                disks[i].v_b * MatrixXcd::Identity(ip.modes, ip.modes);
-        }
-
-        // Speed-scaled target/source coordinates for the projected capacitance.
-        ip.patch_colC[mesh] = -Vb / (2.0 * ip.omega0) *
-                              (G.adjoint() * (sigma.asDiagonal() * LamG)) * V0;
+        const MatrixXcd flux = 0.5 * X + Kstar * X;
+        auto& C = ip.patch_colC[mesh];
+        C.resize(ip.modes * window_size, g0.cols());
+        // Angular orthogonality evaluates G* diag(ds) flux without nodal G or speed matrices.
+        for (int q = 0; q < window_size; ++q)
+            for (int s = 0; s < ip.modes; ++s) {
+                const int n = s == 0 ? m_ang : -m_ang;
+                C.row(ip.modes * q + s) = -M_PI * normalization * disks[q].v_b / ip.omega0 *
+                    flux.row((n + ip.Nmultipole) * window_size + q);
+            }
+        for (std::size_t a = 0; a < source_disks.size(); ++a)
+            C.middleCols(ip.modes * a, ip.modes) *= disks[source_disks[a]].v_b;
         if (!ip.patch_colC[mesh].allFinite())
             throw std::runtime_error("Non-finite capacitance column in interface template " + std::to_string(t));
         if (verbose)
             std::cout << "Interface template " << mesh << ": source y=" << source_y
-                      << ", " << patch_mesh.get_num_meshes() << " disks, " << Ntot << " boundary points, "
+                      << ", " << patch_mesh.get_num_meshes() << " disks, " << patch_mesh.get_num_segments() << " boundary points, "
                       << S.rows() << " Fourier DOFs, " << g0.cols() << " source modes, residual="
                       << relative_residual << ", "
                       << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()
                       << " s" << std::endl;
     }
 
-    ip.bigC = assemble_interface_matrix(ip);
+    if (assemble_global) ip.bigC = assemble_interface_matrix(ip);
     return ip;
 }
 

@@ -1,5 +1,5 @@
 // Standalone convergence experiment; intentionally not part of the automatic unit-test suite.
-#include "workflows/interface_patch.h"
+#include "workflows/periodic_interface_patch.h"
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -107,7 +107,7 @@ int main(int argc, char** argv) try {
                    "z_min,sigma_min,z_spacing,at_boundary\n";
     }
     std::vector<MatrixXcd> previous;
-    std::optional<InterfacePatch> cached;
+    std::optional<PeriodicInterfacePatch> cached;
     std::cout << "nm=" << nm << ", omega0=" << omega0 << ", k*r=" << kr_max
               << ", fixed points=" << npd << "; sweep=" << sweep << ", " << values.size() << " values\n";
     for (int value : values) {
@@ -118,8 +118,8 @@ int main(int argc, char** argv) try {
         const int B = sweep == "colbrook" ? value : colbrook;
         // Only patch/colbrook sweeps can reuse the local solves.
         if (!cached || (sweep != "patch" && sweep != "colbrook"))
-            cached = build_interface_patch(W, Nz > 0 ? P : W, B, up, down, nm,
-                                           disks_up, disks_down, F, npd, omega0, v, nmult, false);
+            cached = build_periodic_interface_patch(W, Nz > 0 ? P : W, B, up, down, nm,
+                                           disks_up, disks_down, F, npd, omega0, Vector2d(0.0, 0.0), v, nmult, false);
         else {
             cached->patch_radius = P;
             cached->colbrook = B;

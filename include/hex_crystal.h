@@ -4,11 +4,15 @@
 #include <string>
 #include <utility>
 #include "workflows/crystal_matrix_bands.h"
+#include "workflows/periodic_interface_patch.h"
+#include "workflows/interface_spectrum.h"
 
 #include <Eigen/Dense>
 
 #include "boundary_mesh.h"
 #include "disk.h"
+
+using namespace workflows;
 
 
 struct KPoint {
@@ -81,6 +85,11 @@ public:
     void compute_high_symmetry_bands(double omega_lo, double omega_hi, int n_omega,
                                      double omega_imag, int mode_index, double radius, int Npath = 20,
                                      bool crystalA = true, bool scan_dirac_candidates = true);
+
+    void compute_interface_bands(double omega_lo, double omega_hi, double omega0,
+        int window_radius, int patch_radius, int colbrook, LatticeVectors up, LatticeVectors down, int nm,
+        std::vector<Disk> disks_up, std::vector<Disk> disks_down, int fringe, int npd, double v, int Nmultipole,
+        int n_z, int mode_index, int Npath, std::string prefix);
 
     void compute_local_bands(double omega_lo, double omega_hi, int n_omega,
                              double omega_imag, const std::string& filename,

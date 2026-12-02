@@ -140,7 +140,7 @@ def main():
         parser.error("--omega-range needs finite LOW < HIGH")
     files = args.files
     if not files:
-        pattern = "multipoleA_dirac_*.csv"
+        pattern = "diracpts/multipoleA_dirac_*.csv"
         files = sorted(Path.cwd().glob(pattern))
         if not files:
             files = sorted((Path(__file__).resolve().parents[1] / "build").glob(pattern))

@@ -20,14 +20,14 @@ using namespace Eigen;
 
 /* Return sigma_min(A), the smallest singular value of a complex matrix. The band searches use
 sigma_min(A^alpha) and sigma_min(M^eps) because singular band/resonance points appear as zeros. */
-double smallest_singular_value(const MatrixXcd& A) {
+static double smallest_singular_value(const MatrixXcd& A) {
     return JacobiSVD<MatrixXcd>(A).singularValues().tail<1>()(0);
 }
 
 /* Golden section minimization of a scalar objective on [left, right]. This assumes the objective
 is locally unimodal on the interval. */
 template <typename Objective>
-std::pair<double, double> golden_min_scalar(const Objective& f, double left, double right, int iters = 24) {
+static std::pair<double, double> golden_min_scalar(const Objective& f, double left, double right, int iters = 24) {
     const double phi = 0.5 * (std::sqrt(5.0) - 1.0);
     double x1 = right - phi * (right - left), x2 = left + phi * (right - left);
     double f1 = f(x1), f2 = f(x2);
