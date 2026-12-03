@@ -150,6 +150,16 @@ add_library(waveguide_core STATIC
     src/workflows/hexagonal_band_run.cpp
 )
 
+# GCC 15.1 and 15.2 can miscompile vectorized complex arithmetic on x86-64
+# (GCC PR 124802). Apply the workaround to callers that compile inline kernels, too.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+   AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15.1
+   AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 15.3
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    message(STATUS "Enabling the GCC x86-64 SLP workaround (PR 124802)")
+    target_compile_options(waveguide_core PUBLIC -fno-tree-slp-vectorize)
+endif()
+
 # Apply precompiled headers if enabled
 if(USE_PRECOMPILED_HEADERS)
     target_precompile_headers(waveguide_core PUBLIC include/pch.h)
