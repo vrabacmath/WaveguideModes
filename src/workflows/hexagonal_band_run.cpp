@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <vector>
 
@@ -90,6 +91,70 @@ void write_bulk_bands(std::ostream& out, const BulkBandResult& bands, const char
         out << side << ',' << nm << ',' << b.point << ',' << b.band << ',' << b.s << ',' << b.theta
             << ',' << b.transverse_phase << ',' << b.alpha.x() << ',' << b.alpha.y()
             << ',' << b.omega.real() << ',' << b.omega.imag() << ',' << b.z.real() << ',' << b.z.imag() << '\n';
+}
+
+void write_multipole_bands(const Crystal& crystal, const BulkBandResult& bulk,
+                           const std::vector<KPoint>& path, const HexagonalBandOptions& opt,
+                           const std::filesystem::path& directory, std::ostream& log) {
+    const double pad = std::max(.25 * (bulk.omega_max - bulk.omega_min), .01 * opt.delta);
+    const auto [lo, hi] = opt.omega_range.value_or(Interval{bulk.omega_min - pad, bulk.omega_max + pad});
+    if (lo <= 0 || opt.omega_points < 3 || !std::isfinite(opt.omega_imag) || opt.omega_imag < 0 ||
+        opt.multipole_order < 0)
+        throw std::invalid_argument("Multipole reference requires positive frequencies, at least three samples, and nonnegative order and omega_imag");
+    const int order = opt.multipole_order ? opt.multipole_order : crystal.suggested_multipole_order(hi);
+    log << "multipole_order=" << order << "\nmultipole_omega_points=" << opt.omega_points
+        << "\nmultipole_omega_lo=" << lo << "\nmultipole_omega_hi=" << hi
+        << "\nmultipole_omega_imag=" << opt.omega_imag << '\n' << std::flush;
+    auto out = open_output(directory / "multipole_bands.csv");
+    out << "nm,point,s,omega,sigma_min\n";
+    std::vector<std::vector<double>> predictions(path.size());
+    for (const auto& band : bulk.samples)
+        if (band.omega.real() > lo && band.omega.real() < hi)
+            predictions[band.point].push_back(band.omega.real());
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        const auto& p = path[i];
+        const Vector2d alpha(p.alpha_x, p.alpha_y);
+        std::map<double, double> samples;
+        const auto eval = [&](double omega) {
+            const auto [it, inserted] = samples.try_emplace(omega);
+            if (inserted)
+                it->second = measure_matrix(crystal.multipole_matrix({omega, opt.omega_imag}, alpha, order)).sigma_min;
+            return it->second;
+        };
+        const int intervals = opt.omega_points - 1;
+        for (int j = 0; j <= intervals; ++j) eval(std::lerp(lo, hi, double(j) / intervals));
+        auto& hints = predictions[i]; // Capacitance eigenvalues already come in frequency order.
+        hints.erase(std::unique(hints.begin(), hints.end()), hints.end());
+        for (std::size_t j = 0; j < hints.size(); ++j) {
+            const double z = hints[j];
+            const double left = j == 0 ? lo : hints[j - 1];
+            const double right = j + 1 == hints.size() ? hi : hints[j + 1];
+            const double step = std::min({(hi - lo) / (4 * intervals), (z - left) / 4, (right - z) / 4});
+            eval(z - step);
+            eval(z);
+            eval(z + step);
+        }
+        const std::vector<std::pair<double, double>> coarse(samples.begin(), samples.end());
+        for (std::size_t j = 1; j + 1 < coarse.size(); ++j) {
+            auto [omega, sigma] = coarse[j];
+            if (sigma > coarse[j - 1].second || sigma > coarse[j + 1].second ||
+                (sigma == coarse[j - 1].second && sigma == coarse[j + 1].second)) continue;
+            double left = coarse[j - 1].first, right = coarse[j + 1].first;
+            constexpr double factor = .6180339887498948482;
+            for (int iter = 0; iter < 28 && right - left > 1e-11; ++iter) {
+                const double a = std::lerp(left, right, 1 - factor), b = std::lerp(left, right, factor);
+                const double fa = eval(a), fb = eval(b);
+                if (fa < sigma) { omega = a; sigma = fa; }
+                if (fb < sigma) { omega = b; sigma = fb; }
+                if (fa < fb) right = b;
+                else left = a;
+            }
+            out << opt.nm << ',' << i << ',' << p.s << ',' << omega << ',' << sigma << '\n';
+        }
+        out.flush();
+        Tools::print_stage_progress("Multipole reference", static_cast<int>(i + 1), static_cast<int>(path.size()));
+    }
+    Tools::finish_progress_line();
 }
 
 // Each band's interval covers every sampled Bloch vector. The complement of
@@ -214,7 +279,8 @@ void compute_interface_bands(const InterfaceBandOptions& opt, const Crystal& upp
 void run_bands(const InterfaceBandOptions& opt, Lattice lattice_up, const std::vector<Disk>& disks_up,
                Lattice lattice_down, const std::vector<Disk>& disks_down, bool projected, bool interface,
                bool equivalent_bulk, const std::filesystem::path& directory,
-               const std::string& command, const std::string& overrides) {
+               const std::string& command, const std::string& overrides,
+               const HexagonalBandOptions* multipole = nullptr, const std::string& primary_side = "upper") {
     std::filesystem::create_directories(directory);
     auto log = open_output(directory / "run.log");
     log << "format_version=1\ncommand=" << command << "\nrequested_overrides=" << overrides
@@ -230,6 +296,8 @@ void run_bands(const InterfaceBandOptions& opt, Lattice lattice_up, const std::v
             << "\ncolbrook=" << opt.colbrook << "\nfringe=" << opt.fringe
             << "\nmultipole_order=" << opt.multipole_order << "\nz_intervals=" << opt.z_intervals
             << "\ninterface_range_source=largest_common_bulk_gap";
+    } else if (!projected) {
+        log << "\nbulk_side=" << primary_side << "\nequivalent_bulk=" << equivalent_bulk;
     }
     log << '\n' << std::flush;
     try {
@@ -261,7 +329,7 @@ void run_bands(const InterfaceBandOptions& opt, Lattice lattice_up, const std::v
         };
         const Crystal upper(disks_up, opt.delta, lattice_up.a1, lattice_up.a2, opt.points_per_disk, opt.background_speed);
         const Crystal lower(disks_down, opt.delta, lattice_down.a1, lattice_down.a2, opt.points_per_disk, opt.background_speed);
-        write_cell("upper", upper);
+        write_cell(primary_side.c_str(), upper);
         if (interface) write_cell("lower", lower);
         const auto family_up = build_dirac_mode_family(upper, 0, opt.nm);
         const auto family_down = interface ? build_dirac_mode_family(lower, 0, opt.nm) : DiracModeFamily{};
@@ -284,10 +352,14 @@ void run_bands(const InterfaceBandOptions& opt, Lattice lattice_up, const std::v
 
         auto bulk = open_output(directory / "bulk_bands.csv");
         bulk << "side,nm,point,band,s,theta,transverse_phase,alpha_x,alpha_y,omega,omega_imag,z,z_imag\n";
-        std::cout << "Computing upper bulk bands for nm=" << opt.nm << std::endl;
-        const auto top = compute_bulk_bands(upper, family_up, path, projected ? opt.transverse_points : 1, "Upper bulk");
-        write_bulk_bands(bulk, top, "upper", opt.nm);
-        log << "upper_omega_min=" << top.omega_min << "\nupper_omega_max=" << top.omega_max << '\n';
+        std::cout << "Computing " << primary_side << " bulk bands for nm=" << opt.nm << std::endl;
+        const char* label = primary_side == "lower" ? "Lower bulk" : "Upper bulk";
+        const auto top = compute_bulk_bands(upper, family_up, path, projected ? opt.transverse_points : 1, label);
+        write_bulk_bands(bulk, top, primary_side.c_str(), opt.nm);
+        log << primary_side << "_omega_min=" << top.omega_min << '\n'
+            << primary_side << "_omega_max=" << top.omega_max << '\n';
+        bulk.flush();
+        if (multipole) write_multipole_bands(upper, top, path, *multipole, directory, log);
         if (interface) {
             auto bands = top.band_ranges;
             double lo = top.omega_min, hi = top.omega_max;
@@ -334,6 +406,62 @@ void run_bands(const InterfaceBandOptions& opt, Lattice lattice_up, const std::v
     }
 }
 
+std::vector<Disk> hexagonal_cell(const HexagonalBandOptions& opt) {
+    const auto speeds = opt.speeds.value_or(opt.radii);
+    return {{opt.radii[0], {1., std::sqrt(3.) / 3}, speeds[0]},
+            {opt.radii[1], {.5, std::sqrt(3.) / 6}, speeds[1]}};
+}
+
+std::vector<Disk> six_disk_hexagon(const Lattice& lattice, double side, const HexagonPair& pair) {
+    if (!std::isfinite(side) || side <= 0 || !std::isfinite(pair.radius) || pair.radius <= 0 ||
+        !std::isfinite(pair.speed) || pair.speed <= 0)
+        throw std::invalid_argument("Hexagon side lengths, disk radius and disk speed must be positive and finite");
+    const auto& [a1, a2] = lattice;
+    const Vector2d center = .5 * (a1 + a2);
+    const std::array<Vector2d, 6> offsets{a1, a2, a2 - a1, -a1, -a2, a1 - a2};
+    // The preset uses a unit triangular lattice. Check the nearest images of
+    // each pair, including contacts between neighboring hexagons.
+    Matrix2d basis;
+    basis.col(0) = a1;
+    basis.col(1) = a2;
+    const Matrix2d inverse = basis.inverse();
+    if (2 * pair.radius >= a1.norm())
+        throw std::invalid_argument("A hexagon disk overlaps its periodic image");
+    std::vector<Disk> disks;
+    for (const auto& offset : offsets) {
+        const Vector2d position = center + side * offset;
+        for (const auto& disk : disks) {
+            const Vector2d diff = inverse * (position - disk.c);
+            const Vector2d nearest = diff.array() - diff.array().round();
+            for (int i = -1; i <= 1; ++i)
+                for (int j = -1; j <= 1; ++j)
+                    if ((basis * (nearest - Vector2d(i, j))).norm() <= 2 * pair.radius)
+                        throw std::invalid_argument("Hexagon disks touch or overlap in the periodic crystal");
+        }
+        disks.push_back({pair.radius, position, pair.speed});
+    }
+    return disks;
+}
+
+std::vector<Disk> hexagonal_bulk_cell(const HexagonalBandOptions& opt, const Lattice& lattice, bool lower) {
+    auto disks = opt.hexagons ? six_disk_hexagon(lattice, opt.hexagons->side_lengths[lower ? 1 : 0], *opt.hexagons)
+                              : hexagonal_cell(opt);
+    if (lower) {
+        if (!opt.hexagons && !opt.mirror) {
+            std::swap(disks[0].r, disks[1].r);
+            std::swap(disks[0].v_b, disks[1].v_b);
+        }
+        // Continue the lattice of cell centers across the seam.
+        for (auto& d : disks) d.c = Vector2d(d.c.x() - .5, -d.c.y());
+    }
+    return disks;
+}
+
+void validate_bulk_reuse(const HexagonalBandOptions& opt) {
+    if (opt.equivalent_bulk && opt.hexagons && opt.hexagons->side_lengths[0] != opt.hexagons->side_lengths[1])
+        throw std::invalid_argument("--equivalent-bulk requires equal side lengths for --hexagons");
+}
+
 } // namespace
 
 void run_interface_bands(Lattice lattice_up, const std::vector<Disk>& disks_up,
@@ -345,20 +473,43 @@ void run_interface_bands(Lattice lattice_up, const std::vector<Disk>& disks_up,
 
 void run_hexagonal_bands(const HexagonalBandOptions& opt, const std::filesystem::path& directory,
                          const std::string& command, const std::string& overrides) {
-    const auto speeds = opt.speeds.value_or(opt.radii);
-    const Vector2d a1(1., 0.), a2(.5, std::sqrt(3.) / 2);
-    const Vector2d upper_site_a(1., std::sqrt(3.) / 3), upper_site_b(.5, std::sqrt(3.) / 6);
-    const std::vector<Disk> disks_up{{opt.radii[0], upper_site_a, speeds[0]},
-                                    {opt.radii[1], upper_site_b, speeds[1]}};
-    auto disks_down = disks_up;
-    if (!opt.mirror) {
-        std::swap(disks_down[0].r, disks_down[1].r);
-        std::swap(disks_down[0].v_b, disks_down[1].v_b);
-    }
-    for (auto& d : disks_down) d.c = Vector2d(d.c.x() - .5, -d.c.y());
-
-    run_bands(opt, {a1, a2}, disks_up, {a1, -a2}, disks_down, opt.projected || opt.interface,
+    const Lattice lattice{{1., 0.}, {.5, std::sqrt(3.) / 2}};
+    validate_bulk_reuse(opt);
+    const auto disks_up = hexagonal_bulk_cell(opt, lattice, false);
+    const auto disks_down = hexagonal_bulk_cell(opt, lattice, true);
+    run_bands(opt, lattice, disks_up, {lattice.a1, -lattice.a2}, disks_down, opt.projected || opt.interface,
               opt.interface, opt.equivalent_bulk, directory, command, overrides);
+}
+
+void run_high_symmetry_bands(const HexagonalBandOptions& opt, const std::filesystem::path& directory,
+                             const std::string& command, const std::string& overrides) {
+    const Lattice lattice{{1., 0.}, {.5, std::sqrt(3.) / 2}};
+    const auto multipole = opt.multipole_reference ? &opt : nullptr;
+    validate_bulk_reuse(opt);
+    const bool explicit_side = opt.high_symmetry_upper || opt.high_symmetry_lower;
+    const bool upper = opt.high_symmetry_upper || !explicit_side;
+    const bool lower = opt.high_symmetry_lower || (!explicit_side && (opt.hexagons || opt.equivalent_bulk));
+    const bool shared = upper && lower && opt.equivalent_bulk;
+    const auto disks_up = upper ? hexagonal_bulk_cell(opt, lattice, false) : std::vector<Disk>{};
+    const auto disks_down = lower ? hexagonal_bulk_cell(opt, lattice, true) : std::vector<Disk>{};
+    if (shared) {
+        const double ratio_up = disks_up.front().v_b / disks_up.front().r;
+        const double ratio_down = disks_down.front().v_b / disks_down.front().r;
+        if (std::abs(ratio_up - ratio_down) > 64 * std::numeric_limits<double>::epsilon() * std::max(ratio_up, ratio_down))
+            throw std::invalid_argument("--equivalent-bulk requires matching reference v_b/r on both sides");
+    }
+    const bool split_runs = opt.hexagons || (upper && lower && !shared);
+    const auto run_side = [&](const char* side, const std::vector<Disk>& disks) {
+        const auto output = split_runs ? directory / side : directory;
+        if (split_runs) std::cout << side << " high-symmetry run: " << output << std::endl;
+        // +/-a2 generate the same infinite lattice. Use the common orientation
+        // so the high-symmetry path visits the same Cartesian points on both sides.
+        run_bands(opt, lattice, disks, lattice, disks, false, false, shared, output,
+                  command, overrides, multipole, side);
+    };
+    if (upper) run_side("upper", disks_up);
+    if (lower && !shared) run_side("lower", disks_down);
+    if (shared) std::cout << "Lower bulk uses the equivalent upper spectrum." << std::endl;
 }
 
 } // namespace workflows

@@ -327,6 +327,17 @@ void print_usage(const char* prog) {
         << "                       --refined adds adaptive phase sampling of interface branches.\n"
         << "                       --mirror reflects the upper cell with each disk's radius and speed.\n"
         << "                       Add --equivalent-bulk when both projected bulk spectra coincide.\n"
+        << "  high-symmetry-bands M-Gamma-K-M capacitance bands for one --nm (default 12).\n"
+        << "                       Add --multipole for a reference with optional --omega-points,\n"
+        << "                       --omega-range LO HI, --omega-imag, and --multipole-order.\n"
+        << "                       Geometry and sampling: --radii RA RB, --speeds VA VB,\n"
+        << "                       --background-speed, --delta, --k-points, --points-per-disk.\n"
+        << "                       Select --upper, --lower, or --both. Default: upper for\n"
+        << "                       two disks, both for six. --equivalent-bulk reuses one spectrum.\n"
+        << "                       Both band commands accept six-disk cells with\n"
+        << "                       --hexagons S1 S2 --radius R0 --speed V0.\n"
+        << "                       S1 is upper and S2 is lower; lengths use the lattice period.\n"
+        << "                       High-symmetry results go into upper/ and lower/.\n"
         << "  hexagonal-dirac     Direct local scan near K; defaults target omega=2.546138.\n"
         << "                       Optional: [n_omega=121] [n_alpha=21] [omega_lo=2.546132]\n"
         << "                       [omega_hi=2.546144] [omega_imag=1e-8] [radius=0.15]\n"
@@ -589,10 +600,15 @@ int main(int argc, char** argv) try {
         return 0;
     }
 
-    if (mode == "hexagonal-lattice" && argc > 2 &&
-        (std::string_view(argv[2]).starts_with("--") || std::string_view(argv[2]) == "-h")) {
+    const bool high_symmetry = mode == "high-symmetry-bands";
+    if (high_symmetry || (mode == "hexagonal-lattice" && argc > 2 &&
+        (std::string_view(argv[2]).starts_with("--") || std::string_view(argv[2]) == "-h"))) {
         try {
             workflows::HexagonalBandOptions opt;
+            if (high_symmetry) opt.multipole_order = 0;
+            std::optional<std::array<double, 2>> side_lengths;
+            std::optional<double> hexagon_radius, hexagon_speed;
+            bool two_disk_options = false;
             std::ostringstream command, overrides;
             for (int i = 0; i < argc; ++i) command << (i ? " " : "") << std::quoted(argv[i]);
             auto argument = [&](int& i, const std::string& flag) {
@@ -633,20 +649,46 @@ int main(int argc, char** argv) try {
                 else if (flag == "--z-intervals") opt.z_intervals = integer();
                 else if (flag == "--delta") opt.delta = real();
                 else if (flag == "--background-speed") opt.background_speed = real();
-                else if (flag == "--radii") opt.radii = std::array{real(), real()};
-                else if (flag == "--speeds") opt.speeds = std::array{real(), real()};
+                else if (flag == "--radii") {
+                    opt.radii = std::array{real(), real()};
+                    two_disk_options = true;
+                } else if (flag == "--speeds") {
+                    opt.speeds = std::array{real(), real()};
+                    two_disk_options = true;
+                }
+                else if (flag == "--hexagons") side_lengths = std::array{real(), real()};
+                else if (flag == "--radius") hexagon_radius = real();
+                else if (flag == "--speed") hexagon_speed = real();
                 else if (flag == "--omega-range") opt.omega_range = std::pair{real(), real()};
+                else if (high_symmetry && flag == "--multipole") opt.multipole_reference = true;
+                else if (high_symmetry && flag == "--omega-points") opt.omega_points = integer();
+                else if (high_symmetry && flag == "--omega-imag") opt.omega_imag = real();
+                else if (high_symmetry && flag == "--upper") opt.high_symmetry_upper = true;
+                else if (high_symmetry && flag == "--lower") opt.high_symmetry_lower = true;
+                else if (high_symmetry && flag == "--both") opt.high_symmetry_upper = opt.high_symmetry_lower = true;
                 else if (flag == "--help" || flag == "-h") { print_usage(argv[0]); return 0; }
-                else throw std::invalid_argument("Unknown band option: " + flag + "; use hexagonal-lattice --help");
+                else throw std::invalid_argument("Unknown band option: " + flag + "; use " + mode + " --help");
             }
-            if (opt.omega_range && !opt.interface)
+            if (side_lengths || hexagon_radius || hexagon_speed) {
+                if (!side_lengths || !hexagon_radius || !hexagon_speed)
+                    throw std::invalid_argument("Use --hexagons S1 S2 --radius R0 --speed V0 together");
+                if (two_disk_options)
+                    throw std::invalid_argument("--radii and --speeds apply to the two-disk cell");
+                opt.hexagons = workflows::HexagonPair{*side_lengths, *hexagon_radius, *hexagon_speed};
+            }
+            if (high_symmetry && (opt.interface || opt.projected))
+                throw std::invalid_argument("Projected and interface options apply to hexagonal-lattice");
+            if (high_symmetry && opt.omega_range && !opt.multipole_reference)
+                throw std::invalid_argument("--omega-range requires --multipole for high-symmetry-bands");
+            if (!high_symmetry && opt.omega_range && !opt.interface)
                 throw std::invalid_argument("--omega-range applies to the interface scan; add --interface");
-            const auto directory = repo_run_dir("run_data_directory", "hexagonal_lattice");
+            const auto directory = repo_run_dir("run_data_directory", high_symmetry ? "high_symmetry_bands" : "hexagonal_lattice");
             std::cout << "Run directory: " << directory << std::endl;
-            workflows::run_hexagonal_bands(opt, directory, command.str(), overrides.str());
+            if (high_symmetry) workflows::run_high_symmetry_bands(opt, directory, command.str(), overrides.str());
+            else workflows::run_hexagonal_bands(opt, directory, command.str(), overrides.str());
             return 0;
         } catch (const std::exception& error) {
-            std::cerr << "hexagonal-lattice: " << error.what() << '\n';
+            std::cerr << mode << ": " << error.what() << '\n';
             return 1;
         }
     }

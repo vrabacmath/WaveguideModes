@@ -1,6 +1,7 @@
 #include "multipole.h"
 #include "q_function.h"
 #include "utils.h"
+#include <exception>
 
 /**
  * Assemble the circular-inclusion crystal operator in the Fourier multipole basis.
@@ -79,6 +80,23 @@ void Multipole::crystal_A(MatrixXcd &A_matrix, int N, const std::vector<Disk>& d
         return 0.5 * (bessel::cyl_j(n - 1, z) - bessel::cyl_j(n + 1, z));
     };
 
+    // Every angular pair with the same order difference shares one lattice sum.
+    const auto lattice_sums = [&](const Vector2d& d) {
+        std::vector<cpxd> values(4 * N + 1);
+        std::exception_ptr error;
+        #pragma omp parallel for schedule(static)
+        for (int order = -2 * N; order <= 2 * N; ++order) {
+            try {
+                values[order + 2 * N] = QFunction::q_function(order, k, alpha, a1, a2, d);
+            } catch (...) {
+                #pragma omp critical(waveguide_lattice_sum_error)
+                if (!error) error = std::current_exception();
+            }
+        }
+        if (error) std::rethrow_exception(error);
+        return values;
+    };
+    const auto self_sums = lattice_sums(Vector2d::Zero());
     for (int ri = 0; ri < NR; ri++) {
         const cpxd k_b = interior_wavenumbers[ri];
         for (int rj = 0; rj < NR; rj++) {
@@ -88,10 +106,11 @@ void Multipole::crystal_A(MatrixXcd &A_matrix, int N, const std::vector<Disk>& d
             Vector2d shift_j = disks[rj].c;
 
             Vector2d d = shift_i - shift_j;
+            const auto other_sums = ri == rj ? std::vector<cpxd>{} : lattice_sums(d);
+            const auto& sums = ri == rj ? self_sums : other_sums;
 
             const cpxd c = -cpxd(0, 0.5) * M_PI * R_j;
 
-            #pragma omp parallel for schedule(static) default(none) shared(S_ext, dS_ext, S_b, dS_b, N, NR, M, ri, rj, R_i, R_j, d, k, k_b, alpha, a1, a2, c, cyl_h1_prime, cyl_j_prime)
             for (int i = 0; i < M; i++) {
                 for (int j = 0; j < M; j++) {
                     int m = i - N;
@@ -101,13 +120,13 @@ void Multipole::crystal_A(MatrixXcd &A_matrix, int N, const std::vector<Disk>& d
                     const cpxd jp_target = cyl_j_prime(m, k * R_i);
                     if (i == j && ri == rj) {
                         S_ext(i * NR + ri, i * NR + ri) = c * j_source * bessel::cyl_h1(m, k * R_i) +
-                                    c * j_source * QFunction::q_function(0, k, alpha, a1, a2, d) * j_target;
+                                    c * j_source * sums[2 * N] * j_target;
                         dS_ext(i * NR + ri, i * NR + ri) = c * k * j_source * cyl_h1_prime(m, k * R_i) +
-                                    c * k * j_source * QFunction::q_function(0, k, alpha, a1, a2, d) * jp_target;
+                                    c * k * j_source * sums[2 * N] * jp_target;
                         S_b(i * NR + ri, i * NR + ri) = c * bessel::cyl_h1(n, k_b * R_j) * bessel::cyl_j(m, k_b * R_i);
                         dS_b(i * NR + ri, i * NR + ri) = c * k_b * bessel::cyl_h1(n, k_b * R_j) * cyl_j_prime(m, k_b * R_i);
                     } else {
-                        const cpxd q = QFunction::q_function(n - m, k, alpha, a1, a2, d);
+                        const cpxd q = sums[n - m + 2 * N];
                         S_ext(i * NR + ri, j * NR + rj) = c * j_source * q * j_target;
                         dS_ext(i * NR + ri, j * NR + rj) = c * k * j_source * q * jp_target;
                         S_b(i * NR + ri, j * NR + rj) = 0.0;

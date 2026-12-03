@@ -31,15 +31,29 @@ void run_interface_bands(Lattice lattice_up, const std::vector<Disk>& disks_up,
                          const InterfaceBandOptions& options, const std::filesystem::path& directory,
                          bool equivalent_bulk = false);
 
+struct HexagonPair {
+    std::array<double, 2> side_lengths;
+    double radius, speed;
+};
+
 struct HexagonalBandOptions : InterfaceBandOptions {
     bool projected = false, interface = false, equivalent_bulk = false, mirror = false;
     // Ordered by the two upper sites. --mirror carries their materials through the reflection.
     std::array<double, 2> radii{.05, .15};
     std::optional<std::array<double, 2>> speeds; // Default: v_b/r = 1 for both sites.
+    std::optional<HexagonPair> hexagons;
+    bool multipole_reference = false;
+    bool high_symmetry_upper = false, high_symmetry_lower = false;
+    int omega_points = 21;
+    double omega_imag = 1e-8;
 };
 
 void run_hexagonal_bands(const HexagonalBandOptions& options,
                          const std::filesystem::path& directory,
                          const std::string& command, const std::string& overrides);
+
+void run_high_symmetry_bands(const HexagonalBandOptions& options,
+                             const std::filesystem::path& directory,
+                             const std::string& command, const std::string& overrides);
 
 } // namespace workflows
