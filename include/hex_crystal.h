@@ -26,21 +26,8 @@ struct MatrixMeasure {
     double log_abs_det;
 };
 
-inline MatrixMeasure measure_matrix(const MatrixXcd& A) {
-    const Eigen::BDCSVD<MatrixXcd> svd(A);
-    const VectorXd singular_values = svd.singularValues();
-    double log_abs_det = 0.0;
-    for (int i = 0; i < singular_values.size(); ++i) {
-        log_abs_det += std::log(std::max(singular_values(i), std::numeric_limits<double>::min()));
-    }
-    return {singular_values.tail<1>()(0), log_abs_det};
-}
-
-inline Vector3d last_3_sv(const MatrixXcd& A) {
-    const Eigen::BDCSVD<MatrixXcd> svd(A);
-    const VectorXd singular_values = svd.singularValues();
-    return singular_values.tail<3>();
-}
+MatrixMeasure measure_matrix(const MatrixXcd& A);
+Vector3d last_3_sv(const MatrixXcd& A);
 
 template <typename Measure>
 void run_one_sweep(const std::string& label,

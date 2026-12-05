@@ -108,6 +108,10 @@ endif()
 # Find OpenMP when available (optional for better cross-platform portability)
 find_package(OpenMP)
 
+# The values-only SVD wrapper uses LAPACK's 32-bit integer interface.
+set(BLA_SIZEOF_INTEGER 4)
+find_package(LAPACK QUIET)
+
 # Compilation speed options
 option(USE_PRECOMPILED_HEADERS "Use precompiled headers for faster compilation" ON)
 option(USE_UNITY_BUILD "Combine source files for faster compilation" OFF)
@@ -146,6 +150,7 @@ add_library(waveguide_core STATIC
     src/workflows/bent_waveguide_field.cpp
     src/workflows/bent_waveguide_exact.cpp
     src/hex_crystal.cpp
+    src/matrix_measure.cpp
     src/workflows/dirac_bands.cpp
     src/workflows/hexagonal_band_run.cpp
 )
@@ -178,6 +183,19 @@ target_link_libraries(waveguide_core
         Eigen3::Eigen
 #        Boost::boost
 )
+
+if(LAPACK_FOUND)
+    set_source_files_properties(src/matrix_measure.cpp PROPERTIES COMPILE_DEFINITIONS WAVEGUIDE_HAS_LAPACK)
+    if(TARGET LAPACK::LAPACK)
+        target_link_libraries(waveguide_core PRIVATE LAPACK::LAPACK)
+    else()
+        target_link_libraries(waveguide_core PRIVATE ${LAPACK_LIBRARIES})
+        target_link_options(waveguide_core INTERFACE ${LAPACK_LINKER_FLAGS})
+    endif()
+    message(STATUS "Values-only SVD: LAPACK (${LAPACK_LIBRARIES})")
+else()
+    message(STATUS "Values-only SVD: Eigen BDCSVD (LAPACK unavailable)")
+endif()
 
 if(OpenMP_CXX_FOUND)
     target_link_libraries(waveguide_core PUBLIC OpenMP::OpenMP_CXX)
