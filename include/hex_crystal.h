@@ -27,7 +27,8 @@ struct MatrixMeasure {
 };
 
 inline MatrixMeasure measure_matrix(const MatrixXcd& A) {
-    const VectorXd singular_values = JacobiSVD<MatrixXcd>(A).singularValues();
+    const Eigen::BDCSVD<MatrixXcd> svd(A);
+    const VectorXd singular_values = svd.singularValues();
     double log_abs_det = 0.0;
     for (int i = 0; i < singular_values.size(); ++i) {
         log_abs_det += std::log(std::max(singular_values(i), std::numeric_limits<double>::min()));
@@ -36,7 +37,8 @@ inline MatrixMeasure measure_matrix(const MatrixXcd& A) {
 }
 
 inline Vector3d last_3_sv(const MatrixXcd& A) {
-    const VectorXd singular_values = JacobiSVD<MatrixXcd>(A).singularValues();
+    const Eigen::BDCSVD<MatrixXcd> svd(A);
+    const VectorXd singular_values = svd.singularValues();
     return singular_values.tail<3>();
 }
 

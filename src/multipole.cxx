@@ -3,6 +3,10 @@
 #include "utils.h"
 #include <exception>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 /**
  * Assemble the circular-inclusion crystal operator in the Fourier multipole basis.
  *
@@ -84,7 +88,7 @@ void Multipole::crystal_A(MatrixXcd &A_matrix, int N, const std::vector<Disk>& d
     const auto lattice_sums = [&](const Vector2d& d) {
         std::vector<cpxd> values(4 * N + 1);
         std::exception_ptr error;
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) if(!omp_in_parallel())
         for (int order = -2 * N; order <= 2 * N; ++order) {
             try {
                 values[order + 2 * N] = QFunction::q_function(order, k, alpha, a1, a2, d);

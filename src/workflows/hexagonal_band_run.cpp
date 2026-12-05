@@ -1,7 +1,9 @@
 #include "workflows/hexagonal_band_run.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -111,7 +113,7 @@ void write_multipole_bands(const Crystal& crystal, const BulkBandResult& bulk,
     for (const auto& band : bulk.samples)
         if (band.omega.real() > lo && band.omega.real() < hi)
             predictions[band.point].push_back(band.omega.real());
-    for (std::size_t i = 0; i < path.size(); ++i) {
+    const auto scan_point = [&](std::size_t i) {
         const auto& p = path[i];
         const Vector2d alpha(p.alpha_x, p.alpha_y);
         std::map<double, double> samples;
@@ -135,6 +137,7 @@ void write_multipole_bands(const Crystal& crystal, const BulkBandResult& bulk,
             eval(z + step);
         }
         const std::vector<std::pair<double, double>> coarse(samples.begin(), samples.end());
+        std::vector<std::pair<double, double>> minima;
         for (std::size_t j = 1; j + 1 < coarse.size(); ++j) {
             auto [omega, sigma] = coarse[j];
             if (sigma > coarse[j - 1].second || sigma > coarse[j + 1].second ||
@@ -149,11 +152,53 @@ void write_multipole_bands(const Crystal& crystal, const BulkBandResult& bulk,
                 if (fa < fb) right = b;
                 else left = a;
             }
-            out << opt.nm << ',' << i << ',' << p.s << ',' << omega << ',' << sigma << '\n';
+            minima.emplace_back(omega, sigma);
         }
-        out.flush();
-        Tools::print_stage_progress("Multipole reference", static_cast<int>(i + 1), static_cast<int>(path.size()));
+        return minima;
+    };
+
+    struct PointResult {
+        std::vector<std::pair<double, double>> minima;
+        std::exception_ptr error;
+    };
+    std::vector<std::optional<PointResult>> completed(path.size());
+    std::size_t next = 0;
+    std::exception_ptr failure;
+    std::atomic<bool> stop{false};
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        if (stop.load(std::memory_order_relaxed)) continue;
+        PointResult result;
+        try {
+            result.minima = scan_point(i);
+        } catch (...) {
+            result.error = std::current_exception();
+        }
+
+        // Flush each finished prefix in path order while other points keep scanning.
+        #pragma omp critical(waveguide_multipole_output)
+        {
+            if (!failure) {
+                try {
+                    completed[i] = std::move(result);
+                    while (next < path.size() && completed[next]) {
+                        const auto& point = *completed[next];
+                        if (point.error) std::rethrow_exception(point.error);
+                        for (const auto& [omega, sigma] : point.minima)
+                            out << opt.nm << ',' << next << ',' << path[next].s << ',' << omega << ',' << sigma << '\n';
+                        out.flush();
+                        completed[next++].reset();
+                        Tools::print_stage_progress("Multipole reference", static_cast<int>(next),
+                                                    static_cast<int>(path.size()));
+                    }
+                } catch (...) {
+                    failure = std::current_exception();
+                    stop.store(true, std::memory_order_relaxed);
+                }
+            }
+        }
     }
+    if (failure) std::rethrow_exception(failure);
     Tools::finish_progress_line();
 }
 
